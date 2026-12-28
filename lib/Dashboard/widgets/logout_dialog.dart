@@ -1,18 +1,19 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_background_service/flutter_background_service.dart';
 import '../../globals.dart';
-import 'package:hive_ce/hive.dart';
-import 'package:loading_animation_widget/loading_animation_widget.dart';
-import 'package:shared_preferences/shared_preferences.dart';
+import '../../shared/widgets/mobo/mobo_loader.dart';
 import '../../LoginPage/services/storage_service.dart';
-import '../../MO/pages/MoList/service/hive/models.dart';
+import '../../core/session/account_switcher.dart';
 import '../../shared/widgets/snackbar.dart';
+import '../../shared/widgets/dialog_heading.dart';
+import '../services/app_bootstrapper.dart';
+import '../../shared/widgets/mobo/mobo_theme.dart';
 
 /// Logout confirmation dialog.
 ///
 /// Features:
 /// • Confirms user logout action
-/// • Shows loading overlay during logout process
+/// • Shows the wait in its own Log Out button (no separate loading card)
 /// • Clears SharedPreferences session data (preserving onboarding flags)
 /// • Stops background services
 /// • Clears offline Hive database data
@@ -28,27 +29,45 @@ class LogoutDialog extends StatefulWidget {
 }
 
 class _LogoutDialogState extends State<LogoutDialog> {
-  /// Controls logout loading state for button and overlay.
+  /// True once Log Out is confirmed: the Log Out button then shows its loader,
+  /// Cancel is off, and the dialog can no longer be dismissed.
   bool isLogoutLoading = false;
 
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    /// One dialog: its Log Out button carries the wait. Back and a tap on the
+    /// scrim are ignored while logging out: popping this dialog would dispose
+    /// it with the logout still running (see [_performLogout]).
+    return PopScope(
+      canPop: !isLogoutLoading,
+      child: _buildConfirmation(context, isDark),
+    );
+  }
+
+  /// The "Confirm Logout" question with its Cancel and Log Out buttons.
+  Widget _buildConfirmation(BuildContext context, bool isDark) {
     return AlertDialog(
-      backgroundColor: isDark ? Colors.grey[800] : Colors.white,
-      title: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Text(
-            "Confirm Logout",
-            style: TextStyle(
-              fontWeight: FontWeight.bold,
-              color: isDark ? Colors.white : Colors.black,
-              fontSize: 18,
+      backgroundColor: MoboTheme.surface(isDark),
+      titlePadding: EdgeInsets.zero,
+      title: DialogHeading(
+        padding: const EdgeInsets.fromLTRB(24, 24, 24, 0),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text(
+              "Confirm Logout",
+              style: TextStyle(
+                fontWeight: FontWeight.bold,
+                color: isDark ? Colors.white : Colors.black,
+                fontSize: 18,
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
+
       /// Confirmation message content.
       content: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -61,6 +80,7 @@ class _LogoutDialogState extends State<LogoutDialog> {
           ),
         ],
       ),
+
       /// Dialog action buttons.
       actions: [
         Row(
@@ -68,15 +88,20 @@ class _LogoutDialogState extends State<LogoutDialog> {
             /// Cancel button — closes dialog.
             Expanded(
               child: ElevatedButton(
-                onPressed: () {
-                  Navigator.pop(context);
-                },
+                onPressed: isLogoutLoading
+                    ? null
+                    : () {
+                        Navigator.pop(context);
+                      },
                 style: OutlinedButton.styleFrom(
-                  foregroundColor: isDark ? Colors.white : Colors.black87,
-                  backgroundColor: isDark ? Colors.grey[800] : Colors.white,
-                  side: BorderSide(
-                    color: isDark ? Colors.white : AppStyle.primaryColor,
-                  ),
+                  foregroundColor: AppStyle.primaryColor,
+                  backgroundColor: Colors.transparent,
+                  // This is really an ElevatedButton styled to look outlined,
+                  // so its default elevated-button shadow has to be zeroed
+                  // out explicitly — OutlinedButton.styleFrom() alone doesn't
+                  // touch it.
+                  elevation: 0,
+                  side: BorderSide(color: AppStyle.primaryColor),
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(8.0),
                   ),
@@ -85,7 +110,7 @@ class _LogoutDialogState extends State<LogoutDialog> {
                   "Cancel",
                   style: TextStyle(
                     fontWeight: FontWeight.bold,
-                    color: isDark ? Colors.white : AppStyle.primaryColor,
+                    color: AppStyle.primaryColor,
                   ),
                 ),
               ),
@@ -95,16 +120,24 @@ class _LogoutDialogState extends State<LogoutDialog> {
             /// Logout button — triggers logout process.
             Expanded(
               child: ElevatedButton(
-                onPressed: () async {
-                  await _performLogout(context);
-                },
+                /// This dialog is deliberately *not* popped here. Popping it
+                /// first disposes this State while the logout is still running,
+                /// after which its context is dead: the trailing `setState`
+                /// threw, and every `context.mounted` guard inside
+                /// [_performLogout] silently skipped its block — so the app
+                /// state was never reset. The button shows the loader instead,
+                /// and the final `pushNamedAndRemoveUntil`
+                /// clears it along with everything else.
+                onPressed: isLogoutLoading
+                    ? null
+                    : () => _performLogout(context),
                 style: ElevatedButton.styleFrom(
-                  backgroundColor: isDark
-                      ? Colors.red[700]
-                      : Theme.of(context).colorScheme.error,
-                  foregroundColor: isDark
-                      ? Colors.white
-                      : Theme.of(context).colorScheme.onError,
+                  backgroundColor: AppStyle.primaryColor,
+                  foregroundColor: Colors.white,
+                  // Brand with the white loader while logging out, not the
+                  // grey of a disabled button.
+                  disabledBackgroundColor: AppStyle.primaryColor,
+                  disabledForegroundColor: Colors.white,
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(10),
                   ),
@@ -112,14 +145,18 @@ class _LogoutDialogState extends State<LogoutDialog> {
                     horizontal: 20,
                     vertical: 12,
                   ),
-                  elevation: isDark ? 0 : 3,
+                  elevation: 0,
                 ),
                 child: isLogoutLoading
-                    ? const CircularProgressIndicator(color: Colors.white)
-                    :  Text(
-                  'Log Out',
-                  style: TextStyle(fontWeight: FontWeight.w600),
-                ),
+                    ? const ButtonLoading(
+                        label: 'Logging out...',
+                        fontSize: 14,
+                        loaderSize: 20,
+                      )
+                    : const Text(
+                        'Log Out',
+                        style: TextStyle(fontWeight: FontWeight.w600),
+                      ),
               ),
             ),
           ],
@@ -131,98 +168,39 @@ class _LogoutDialogState extends State<LogoutDialog> {
   /// Performs complete logout flow.
   ///
   /// Steps:
-  /// 1. Shows loading overlay
-  /// 2. Clears SharedPreferences session data (preserves onboarding flags)
+  /// 1. Puts the Log Out button into its loading state
+  /// 2. Clears the loaded blocs/providers, which outlive the navigation below
   /// 3. Stops background services
-  /// 4. Clears Hive offline data (products, BOM, users, work centers)
+  /// 4. Clears the session, account preferences and Hive offline data
   /// 5. Navigates to login screen
   Future<void> _performLogout(BuildContext context) async {
     setState(() => isLogoutLoading = true);
 
-    /// Show non-dismissible loading dialog.
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) {
-        final isDark = Theme.of(context).brightness == Brightness.dark;
-        return Dialog(
-          backgroundColor: isDark ? Colors.grey[850] : Colors.white,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(20),
-          ),
-          child: Padding(
-            padding: const EdgeInsets.all(24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                LoadingAnimationWidget.fourRotatingDots(
-                  color: isDark ? Colors.white : AppStyle.primaryColor,
-                  size: 50,
-                ),
-                const SizedBox(height: 20),
-                Text(
-                  "Logging out...",
-                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  "Please wait while we process your request.",
-                  textAlign: TextAlign.center,
-                  style: TextStyle(fontSize: 14, color: Colors.grey),
-                ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-
     await Future.delayed(const Duration(seconds: 2));
 
-    final prefs = await SharedPreferences.getInstance();
+    if (!context.mounted) return;
 
-    /// Preserve important onboarding and history flags.
-    List<String> urlHistory = prefs.getStringList('urlHistory') ?? [];
-    bool isGetStarted = prefs.getBool('hasSeenGetStarted') ?? false;
+    /// Clear the widget tree's state first. Every list bloc and provider is
+    /// registered above the navigator, so the navigation below does not dispose
+    /// them — leaving this out means whoever logs in next is briefly shown this
+    /// user's manufacturing orders, work orders and scrap.
+    AppBootstrapper.resetAppState(context);
 
-    /// Clear session data.
-    await prefs.clear();
-
-    /// Restore preserved keys.
-    await prefs.setStringList('urlHistory', urlHistory);
-    await prefs.setBool('hasSeenGetStarted', isGetStarted);
-
-    /// Stop background service.
+    /// Stop the background sync before the session it relies on disappears.
     await stopBackgroundService();
 
-    /// Clear Hive offline storage.
-    final productBox = Hive.isBoxOpen('products')
-        ? Hive.box<HiveProduct>('products')
-        : await Hive.openBox<HiveProduct>('products');
-    final bomBox = Hive.isBoxOpen('bom')
-        ? Hive.box<HiveBom>('bom')
-        : await Hive.openBox<HiveBom>('bom');
-    final userBox = Hive.isBoxOpen('users')
-        ? Hive.box<HiveUserModel>('users')
-        : await Hive.openBox<HiveUserModel>('users');
-    final workCenterBox = Hive.isBoxOpen('workCenters')
-        ? Hive.box<HiveWorkCenter>('workCenters')
-        : await Hive.openBox<HiveWorkCenter>('workCenters');
+    /// Ends the session and clears the account's preferences, cached Odoo
+    /// client, in-memory timers and offline Hive boxes in one place. Device
+    /// preferences (theme, motion, onboarding, server history) are preserved.
+    await AccountSwitcher.signOut();
 
-    await productBox.clear();
-    await bomBox.clear();
-    await userBox.clear();
-    await workCenterBox.clear();
+    if (!context.mounted) return;
 
-    if (context.mounted) {
-      Navigator.pop(context);
-
-      /// Navigate to login and remove navigation stack.
-      Navigator.pushNamedAndRemoveUntil(context, '/login', (route) => false);
-      CustomSnackbar.showSuccess(context, 'Logged out successfully');
-    }
-
-    setState(() => isLogoutLoading = false);
+    /// Clears the whole stack — this dialog included — and lands on the login
+    /// screen. No `setState` follows:
+    /// this widget is gone by the time the frame is built.
+    Navigator.pushNamedAndRemoveUntil(context, '/login', (route) => false);
+    CustomSnackbar.showSuccess(context, 'Logged out successfully');
   }
 
   /// Stops Flutter background service if running.

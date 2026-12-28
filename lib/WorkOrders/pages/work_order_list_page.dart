@@ -1,20 +1,24 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:hugeicons/hugeicons.dart';
-import 'package:loading_animation_widget/loading_animation_widget.dart';
 import 'package:lottie/lottie.dart';
 import 'package:mobo_manufacturing_app/shared/widgets/snackbar.dart';
 import 'package:provider/provider.dart';
-import 'package:shimmer/shimmer.dart';
 import '../../MO/pages/MoForm/models/work_center.dart';
 import '../../Rating/review_service.dart';
-import '../../globals.dart';
+import '../../shared/widgets/filter_group_widget.dart';
+import '../../shared/widgets/list_kanban_header_widget.dart';
 import '../data/work_order_timer_manager.dart';
-import '../model/lost_wo_reason.dart';
 import '../model/work_order.dart';
 import '../providers/work_order_provider.dart';
+import '../service/work_order_filters.dart';
+import '../service/work_order_state_labels.dart';
+import '../service/work_order_service.dart';
+import '../widget/block_work_order_dialog.dart';
+import '../widget/work_order_list_shimmer.dart';
 import '../widget/work_order_list_tile.dart';
+import '../../shared/quality/quality_checks_sheet.dart';
+import '../../shared/widgets/no_results_empty_state.dart';
 
 /// Main screen displaying the list of Work Orders (mrp.workorder records).
 ///
@@ -34,23 +38,22 @@ class WorkOrderListPage extends StatefulWidget {
   State<WorkOrderListPage> createState() => _WorkOrderListPageState();
 }
 
-class _WorkOrderListPageState extends State<WorkOrderListPage> {
-  // Blocked work orders (for UI indication)
-  Set<int> blockedIds = {};
+class _WorkOrderListPageState extends State<WorkOrderListPage>
+    with WidgetsBindingObserver {
+  /// How often the rows on screen are re-read, so a work order started, paused
+  /// or finished somewhere else (Odoo's backend, a tablet) shows up here
+  /// without the user having to pull to refresh.
+  static const _serverSyncInterval = Duration(seconds: 15);
 
   // Loading & error states
   bool isLoading = true;
   String? errorMessage;
 
-  // Lost reason dropdown data
-  List<LostWoReason> lostReason = [];
-  int? selectedReason;
-  String? selectedReasonName;
-
   // UI timers
   Timer? _timer;
   final timerManager = WorkOrderTimerManager();
   Timer? _uiTimer;
+  Timer? _syncTimer;
 
   // Pagination & search
   int totalCount = 0;
@@ -68,6 +71,7 @@ class _WorkOrderListPageState extends State<WorkOrderListPage> {
   // Loading states per work order
   Map<int, bool> isLoadingMap = {};
   Map<int, bool> isDoneLoadingMap = {};
+  Map<int, bool> isBlockActionLoadingMap = {};
 
   late final WorkOrderProvider provider;
 
@@ -75,22 +79,58 @@ class _WorkOrderListPageState extends State<WorkOrderListPage> {
   bool hasFilters = false;
   bool hasGroupBy = false;
 
-  // Status filter options (technical names)
-  final Map<String, String> filterTechnicalNames = {
-    "In Progress": "progress",
-    "Ready": "ready",
-    "Waiting": "waiting",
-    "Pending": "pending",
-    "Draft": "draft",
-    "Finished": "finished",
-    "Late": "late",
+  /// Filters offered by the sheet, grouped into the sections it renders as
+  /// separate chip rows.
+  ///
+  /// Odoo 19 merged the "Waiting" and "Pending" work order states into
+  /// "Blocked", so the statuses offered follow what the server has.
+  ///
+  /// The status names are the server's own ("To Do", not "Ready", on Odoo 19
+  /// and 20), and "Draft" is offered only where the backend has that filter.
+  static Map<String, Map<String, String>> _filterSections({
+    required bool blockedState,
+    bool offersDraft = true,
+    List<WorkCenter> workCenters = const [],
+  }) => {
+    "Status": {
+      if (offersDraft) "Draft": "draft",
+      WorkOrderStateLabels.text('ready', 'Ready'): "ready",
+      if (blockedState) ...{
+        WorkOrderStateLabels.text('blocked', 'Blocked'): "blocked",
+      } else ...{
+        WorkOrderStateLabels.text('waiting', 'Waiting'): "waiting",
+        WorkOrderStateLabels.text('pending', 'Pending'): "pending",
+      },
+      WorkOrderStateLabels.text('progress', 'In Progress'): "progress",
+      WorkOrderStateLabels.text('done', 'Finished'): "finished",
+    },
+    "Scheduling": {"Late": "late"},
+    if (workCenters.isNotEmpty)
+      "Work Center": workCenterFilterChoices(workCenters),
   };
 
-  // Grouping options
-  final Map<String, String> groupTechnicalNames = {
-    "Manufacturing Order": "production_id",
-    "Work Center": "workcenter_id",
-    "Status": "state",
+  /// Group-by options. A null `value` is the "None" entry.
+  static const Map<String, Map<String, dynamic>> _groupSections = {
+    "None": {"value": null},
+    "Manufacturing Order": {
+      "value": "production_id",
+      "description": "Cluster work orders by their manufacturing order",
+    },
+    "Work Center": {
+      "value": "workcenter_id",
+      "description": "Cluster work orders by the work center they run on",
+    },
+    "Status": {
+      "value": "state",
+      "description": "Cluster work orders by their current stage",
+    },
+  };
+
+  /// Label → technical name, used for the group chip in the list header.
+  static final Map<String, String> groupTechnicalNames = {
+    for (final entry in _groupSections.entries)
+      if (entry.value["value"] != null)
+        entry.key: entry.value["value"] as String,
   };
 
   @override
@@ -98,17 +138,60 @@ class _WorkOrderListPageState extends State<WorkOrderListPage> {
     super.initState();
     provider = context.read<WorkOrderProvider>();
 
+    /// The provider is shared app-wide and outlives this page — the dashboard
+    /// disposes the page on every tab switch — so what it holds can be both
+    /// empty (after an account change) and stale (a work order created or
+    /// started from a manufacturing order never passes through here). Both are
+    /// settled on entry: a silent reload keeps the cached list on screen while
+    /// the current page is refetched. Deferred to after the frame because both
+    /// calls notify listeners synchronously.
+    ///
+    /// Leaving the tab also ends the search: the box is rebuilt empty with this
+    /// page, so a list still filtered by the last visit's search would be
+    /// showing results for something the box doesn't say. Clearing it reloads
+    /// from page 0 behind the searching state, which makes the silent reload
+    /// redundant.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (!provider.isInitialized) {
+        _initialize(provider);
+      } else if (provider.searchText.isNotEmpty) {
+        provider.setSearchText('');
+      } else {
+        provider.loadWorkOrders(silent: true);
+      }
+    });
+
     // UI refresh timer for real-time duration display
     _uiTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted) setState(() {});
     });
+
+    WidgetsBinding.instance.addObserver(this);
+    _syncTimer = Timer.periodic(_serverSyncInterval, (_) => _syncWithServer());
 
     // Debounced search listener
     _searchController.addListener(_onSearchChanged);
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _syncWithServer();
+  }
+
+  /// Re-reads the rows on screen in place (see
+  /// [WorkOrderProvider.refreshInPlace]); the provider starts or drops the
+  /// timers to match. Skipped while a load is already running, which does the
+  /// same on its own.
+  void _syncWithServer() {
+    if (!mounted || provider.isPaginationLoading || provider.isLoading) return;
+    provider.refreshInPlace();
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _syncTimer?.cancel();
     _uiTimer?.cancel();
     _timer?.cancel();
     _searchController.removeListener(_onSearchChanged);
@@ -127,65 +210,14 @@ class _WorkOrderListPageState extends State<WorkOrderListPage> {
     });
   }
 
-  /// Builds the persistent search bar with filter icon trigger
-  Widget _buildSearchBar(bool isDark) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 10.0),
-      child: Container(
-        width: double.infinity,
-        decoration: BoxDecoration(
-          boxShadow: [
-            BoxShadow(
-              color: const Color(0xFF000000).withOpacity(0.05),
-              offset: const Offset(0, 6),
-              blurRadius: 16,
-              spreadRadius: 2,
-            ),
-          ],
-          borderRadius: BorderRadius.circular(12),
-          color: isDark ? const Color(0xFF2A2A2A) : const Color(0xffF8FAFB),
-        ),
-        child: TextField(
-          controller: _searchController,
-          decoration: InputDecoration(
-            contentPadding: const EdgeInsets.symmetric(
-              horizontal: 12,
-              vertical: 8,
-            ),
-            hintText: 'Search Work Orders...',
-            hintStyle: TextStyle(
-              color: isDark ? Colors.white : const Color(0xff1E1E1E),
-              fontWeight: FontWeight.w400,
-              fontSize: 15,
-            ),
-            prefixIcon: IconButton(
-              icon: Icon(
-                HugeIcons.strokeRoundedFilterHorizontal,
-                color: isDark ? Colors.grey[400] : Colors.grey[600],
-                size: 18,
-              ),
-              tooltip: 'Filter by status',
-              onPressed: () => openFilterGroupBySheet(context),
-            ),
-            border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(12),
-              borderSide: BorderSide.none,
-            ),
-            focusedBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(12),
-              borderSide: BorderSide(color: AppStyle.primaryColor),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
   /// Opens the advanced filter & group-by bottom sheet modal
   void openFilterGroupBySheet(BuildContext context) {
     final provider = context.read<WorkOrderProvider>();
 
-    List<String> tempFilters = List.from(provider.selectedStatuses);
+    List<String> tempFilters = appliedWorkOrderChoices(
+      statuses: provider.selectedStatuses,
+      workCenterIds: provider.selectedWorkCenterIds,
+    );
     String? tempGroupBy = provider.groupBy;
 
     showModalBottomSheet(
@@ -194,287 +226,104 @@ class _WorkOrderListPageState extends State<WorkOrderListPage> {
       backgroundColor: Colors.transparent,
       builder: (_) => StatefulBuilder(
         builder: (context, setDialogState) {
-          final isDark = Theme.of(context).brightness == Brightness.dark;
-          final groupMap = groupTechnicalNames;
-
-          return Container(
-            height: MediaQuery.of(context).size.height * 0.8,
-            decoration: BoxDecoration(
-              color: isDark ? const Color(0xFF232323) : Colors.white,
-              borderRadius: const BorderRadius.vertical(
-                top: Radius.circular(16),
-              ),
+          return FilterGroupWidget(
+            title: 'Work Orders',
+            setDialogState: setDialogState,
+            filterMap: _filterSections(
+              blockedState: provider.usesBlockedState,
+              offersDraft: provider.offersDraftFilter,
+              workCenters: provider.workCenters,
             ),
-            child: DefaultTabController(
-              length: 2,
-              child: Column(
-                children: [
-                  // Header
-                  Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 20,
-                      vertical: 16,
-                    ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            'Filter & Group By',
-                            style: TextStyle(
-                              color: isDark ? Colors.white : Colors.black87,
-                              fontSize: 18,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                        IconButton(
-                          onPressed: () => Navigator.of(context).pop(),
-                          icon: Icon(
-                            Icons.close,
-                            color: isDark ? Colors.white : Colors.black54,
-                          ),
-                          splashRadius: 20,
-                        ),
-                      ],
-                    ),
-                  ),
-
-                  // Tab bar
-                  Container(
-                    margin: const EdgeInsets.symmetric(horizontal: 16),
-                    decoration: BoxDecoration(
-                      color: isDark ? Colors.grey[800] : Colors.grey[100],
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: TabBar(
-                      indicator: BoxDecoration(
-                        color: isDark
-                            ? Color(0xFF2A2A2A)
-                            : AppStyle.primaryColor,
-                        borderRadius: BorderRadius.circular(10),
-                        boxShadow: [
-                          BoxShadow(
-                            color: isDark
-                                ? Color(0xFF2A2A2A).withOpacity(0.3)
-                                : AppStyle.primaryColor.withOpacity(0.3),
-                            blurRadius: 8,
-                            offset: const Offset(0, 2),
-                          ),
-                        ],
-                      ),
-                      indicatorPadding: const EdgeInsets.all(4),
-                      indicatorSize: TabBarIndicatorSize.tab,
-                      dividerColor: Colors.transparent,
-                      labelColor: Colors.white,
-                      unselectedLabelColor: isDark
-                          ? Colors.grey[400]
-                          : Colors.grey[600],
-                      labelStyle: TextStyle(
-                        fontWeight: FontWeight.w600,
-                        fontSize: 14,
-                      ),
-                      unselectedLabelStyle: TextStyle(
-                        fontWeight: FontWeight.w500,
-                        fontSize: 14,
-                      ),
-                      tabs: [
-                        Tab(height: 48, text: "Filter"),
-                        Tab(height: 48, text: "Group By"),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-
-                  // Tab content
-                  Expanded(
-                    child: TabBarView(
-                      children: [
-                        Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 20),
-                          child: Wrap(
-                            spacing: 8,
-                            runSpacing: 8,
-                            children: filterTechnicalNames.keys.map((label) {
-                              final tech = filterTechnicalNames[label]!;
-                              final selected = tempFilters.contains(tech);
-
-                              return FilterChip(
-                                label: Text(
-                                  label,
-                                  style: TextStyle(
-                                    fontSize: 13,
-                                    color: selected
-                                        ? Colors.white
-                                        : (isDark
-                                              ? Colors.white70
-                                              : Colors.black87),
-                                  ),
-                                ),
-                                selected: selected,
-                                selectedColor: isDark
-                                    ? Color(0xFF131313)
-                                    : AppStyle.primaryColor,
-                                backgroundColor: isDark
-                                    ? const Color(0xFF2A2A2A)
-                                    : Colors.white,
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(8),
-                                ),
-                                checkmarkColor: Colors.white,
-                                onSelected: (val) {
-                                  setDialogState(() {
-                                    if (val) {
-                                      tempFilters.add(tech);
-                                    } else {
-                                      tempFilters.remove(tech);
-                                    }
-                                  });
-                                },
-                              );
-                            }).toList(),
-                          ),
-                        ),
-
-                        ListView(
-                          padding: const EdgeInsets.all(20),
-                          children: groupMap.keys.map((label) {
-                            final tech = groupMap[label]!;
-                            final isSelected = tempGroupBy == tech;
-
-                            return Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                GestureDetector(
-                                  onTap: () {
-                                    setDialogState(() {
-                                      tempGroupBy = tech;
-                                    });
-                                  },
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      vertical: 8,
-                                    ),
-                                    margin: const EdgeInsets.only(
-                                      bottom: 6,
-                                      left: 12,
-                                    ),
-                                    child: Row(
-                                      children: [
-                                        Icon(
-                                          isSelected
-                                              ? Icons.radio_button_checked
-                                              : Icons.radio_button_unchecked,
-                                          color: isSelected
-                                              ? (isDark
-                                                    ? Colors.white
-                                                    : AppStyle.primaryColor)
-                                              : Colors.grey,
-                                          size: 22,
-                                        ),
-                                        const SizedBox(width: 12),
-                                        Text(
-                                          label,
-                                          style: TextStyle(
-                                            color: isDark
-                                                ? Colors.white70
-                                                : Colors.black87,
-                                            fontSize: 15,
-                                            fontWeight: FontWeight.w500,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            );
-                          }).toList(),
-                        ),
-                      ],
-                    ),
-                  ),
-
-                  // Action buttons
-                  Container(
-                    padding: const EdgeInsets.all(20),
-                    decoration: BoxDecoration(
-                      color: isDark ? Colors.grey[850] : Colors.grey[50],
-                      border: Border(
-                        top: BorderSide(
-                          color: isDark ? Colors.grey[700]! : Colors.grey[200]!,
-                        ),
-                      ),
-                    ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: OutlinedButton(
-                            onPressed: () {
-                              provider.clearFilters();
-                              provider.setGroupBy(null);
-                              Navigator.pop(context);
-                            },
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: isDark
-                                  ? Colors.white
-                                  : Colors.black87,
-                              side: BorderSide(
-                                color: isDark
-                                    ? Colors.grey[600]!
-                                    : Colors.grey[300]!,
-                              ),
-                              padding: const EdgeInsets.symmetric(vertical: 12),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(8),
-                              ),
-                            ),
-                            child: Text(
-                              'Clear All',
-                              style: TextStyle(
-                                color: isDark ? Colors.white : Colors.black,
-                                fontWeight: FontWeight.normal,
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          flex: 2,
-                          child: ElevatedButton(
-                            onPressed: () {
-                              provider.setStatusFilter(tempFilters);
-                              provider.setGroupBy(tempGroupBy);
-                              Navigator.pop(context);
-                            },
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: isDark
-                                  ? Colors.white
-                                  : AppStyle.primaryColor,
-                              foregroundColor: Colors.white,
-                              padding: const EdgeInsets.symmetric(vertical: 12),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(8),
-                              ),
-                            ),
-                            child: Text(
-                              'Apply',
-                              style: TextStyle(
-                                color: isDark ? Colors.black : Colors.white,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
+            groupMap: _groupSections,
+            tempFilters: tempFilters,
+            tempGroupBy: tempGroupBy,
+            onGroupByChanged: (value) => tempGroupBy = value,
+            onDateUnitChanged: (_) {},
+            onClear: () {
+              _searchController.clear();
+              provider.clearAll();
+              Navigator.pop(context);
+            },
+            onSubmit: () {
+              provider.applyFilters(
+                statuses: [
+                  for (final choice in tempFilters)
+                    if (!choice.startsWith(workCenterFilterPrefix)) choice,
                 ],
-              ),
-            ),
+                workCenterIds: [
+                  for (final choice in tempFilters)
+                    if (choice.startsWith(workCenterFilterPrefix))
+                      ?int.tryParse(
+                        choice.substring(workCenterFilterPrefix.length),
+                      ),
+                ],
+                groupBy: tempGroupBy,
+              );
+              Navigator.pop(context);
+            },
           );
         },
       ),
     );
+  }
+
+  /// Opens Odoo's own "Block Workcenter" wizard (a required reason + an
+  /// optional description), then blocks via [WorkOrderProvider] — the same
+  /// backend call Odoo's dialog makes, identical on 17/18/19/20.
+  Future<void> _handleBlockWorkOrder(WorkOrder wo) async {
+    await showDialog(
+      context: context,
+      builder: (_) => BlockWorkOrderDialog(
+        reasons: provider.lostReasons,
+        onBlock: (reasonId, description) async {
+          setState(() => isBlockActionLoadingMap[wo.id] = true);
+          final success = await provider.blockWorkOrder(
+            workCenterId: wo.workCenterId,
+            reasonId: reasonId,
+            description: description,
+          );
+          if (!mounted) return;
+          setState(() => isBlockActionLoadingMap[wo.id] = false);
+          if (success) {
+            CustomSnackbar.showSuccess(
+              context,
+              'Work order blocked successfully',
+            );
+          } else if (provider.alertMessage != null) {
+            CustomSnackbar.showError(context, provider.alertMessage!);
+          }
+        },
+      ),
+    );
+  }
+
+  /// Unblocks immediately — Odoo's own Unblock has no wizard either: clicking
+  /// the red status dot calls `button_unblock` right away.
+  Future<void> _handleUnblockWorkOrder(WorkOrder wo) async {
+    setState(() => isBlockActionLoadingMap[wo.id] = true);
+    final success = await provider.unblockWorkOrder(wo.id);
+    if (!mounted) return;
+    setState(() => isBlockActionLoadingMap[wo.id] = false);
+    if (success) {
+      CustomSnackbar.showSuccess(context, 'Work order unblocked successfully');
+    } else if (provider.alertMessage != null) {
+      CustomSnackbar.showError(context, provider.alertMessage!);
+    }
+  }
+
+  /// The quality checks Odoo still wants done on [wo], done first (see
+  /// [ensureQualityChecksDone]); whether to go on and finish it. The list is
+  /// refreshed when not, since passing a check can start the work order.
+  Future<bool> _qualityChecksDone(WorkOrder wo) async {
+    final goOn = await ensureQualityChecksDone(
+      context,
+      workOrderId: wo.id,
+      workOrderName: wo.operation,
+    );
+    if (!goOn && mounted) {
+      await context.read<WorkOrderProvider>().refreshInPlace();
+    }
+    return goOn;
   }
 
   @override
@@ -487,269 +336,39 @@ class _WorkOrderListPageState extends State<WorkOrderListPage> {
           backgroundColor: isDark ? Colors.grey[900] : Colors.grey[50],
           body: Column(
             children: [
-              _buildSearchBar(isDark),
-
-              // Pagination & filter/group badges
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(
-                    minWidth: MediaQuery.of(context).size.width - 35,
-                  ),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 16.0),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        // Filter/Group badges
-                        Builder(
-                          builder: (context) {
-                            hasFilters = provider.selectedStatuses.isNotEmpty;
-                            hasGroupBy =
-                                (provider.groupBy?.isNotEmpty ?? false);
-
-                            if (!hasFilters && !hasGroupBy) {
-                              return Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 4,
-                                  vertical: 6,
-                                ),
-                                child: Text(
-                                  "No filters applied",
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: isDark
-                                        ? Colors.white70
-                                        : Colors.black54,
-                                    fontWeight: FontWeight.w500,
-                                  ),
-                                ),
-                              );
-                            }
-
-                            String? groupDisplayName;
-                            if (hasGroupBy) {
-                              final groupMap = {
-                                "Manufacturing Order": "production_id",
-                                "Work Center": "workcenter_id",
-                                "Status": "state",
-                              };
-
-                              groupDisplayName = groupMap.keys.firstWhere(
-                                (key) => groupMap[key] == provider.groupBy,
-                                orElse: () =>
-                                    provider.groupBy!.replaceAll('_', ' '),
-                              );
-                            }
-                            return Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                if (hasFilters)
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 8,
-                                      vertical: 4,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: isDark
-                                          ? Colors.white70
-                                          : Colors.black,
-                                      borderRadius: BorderRadius.circular(12),
-                                    ),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Text(
-                                          provider.selectedStatuses.length
-                                              .toString(),
-                                          style: TextStyle(
-                                            fontSize: 12,
-                                            color: isDark
-                                                ? Colors.black
-                                                : Colors.white,
-                                            fontWeight: FontWeight.w500,
-                                          ),
-                                        ),
-                                        const SizedBox(width: 4),
-                                        Text(
-                                          "Active",
-                                          style: TextStyle(
-                                            fontSize: 12,
-                                            color: isDark
-                                                ? Colors.black
-                                                : Colors.white,
-                                            fontWeight: FontWeight.w500,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                if (hasGroupBy) ...[
-                                  if (hasFilters) const SizedBox(width: 8),
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 8,
-                                      vertical: 4,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: isDark
-                                          ? Colors.white70
-                                          : Colors.black,
-                                      borderRadius: BorderRadius.circular(12),
-                                    ),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Icon(
-                                          HugeIcons.strokeRoundedLayer,
-                                          size: 16,
-                                          color: isDark
-                                              ? Colors.black
-                                              : Colors.white,
-                                        ),
-                                        const SizedBox(width: 6),
-                                        Text(
-                                          groupDisplayName ?? "Group",
-                                          style: TextStyle(
-                                            fontSize: 12,
-                                            color: isDark
-                                                ? Colors.black
-                                                : Colors.white,
-                                            fontWeight: FontWeight.w500,
-                                          ),
-                                          overflow: TextOverflow.ellipsis,
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ],
-                              ],
-                            );
-                          },
-                        ),
-
-                        // Pagination controls
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 6,
-                              ),
-                              decoration: BoxDecoration(
-                                color: isDark
-                                    ? Colors.grey[800]
-                                    : Colors.grey[100],
-                                borderRadius: BorderRadius.circular(20),
-                                border: Border.all(
-                                  color: isDark
-                                      ? Colors.grey[700]!
-                                      : Colors.grey[300]!,
-                                  width: 1,
-                                ),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Text(
-                                    provider.pageRange,
-                                    style: TextStyle(
-                                      color: isDark
-                                          ? Colors.white70
-                                          : Colors.black87,
-                                      fontSize: 14,
-                                    ),
-                                  ),
-                                  Text(
-                                    '/',
-                                    style: TextStyle(
-                                      color: isDark
-                                          ? Colors.white70
-                                          : Colors.black87,
-                                      fontSize: 14,
-                                    ),
-                                  ),
-                                  Text(
-                                    '${provider.totalCount}',
-                                    style: TextStyle(
-                                      color: isDark
-                                          ? Colors.white70
-                                          : Colors.black87,
-                                      fontSize: 14,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-
-                            Container(
-                              margin: const EdgeInsets.symmetric(
-                                horizontal: 4.0,
-                              ),
-                              child: InkWell(
-                                onTap: provider.hasPreviousPage
-                                    ? () => provider.previousPage()
-                                    : null,
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    vertical: 8.0,
-                                    horizontal: 4,
-                                  ),
-                                  child: Icon(
-                                    HugeIcons.strokeRoundedArrowLeft01,
-                                    size: 20,
-                                    color: provider.hasPreviousPage
-                                        ? (isDark
-                                              ? Colors.white70
-                                              : Colors.black87)
-                                        : (isDark
-                                              ? Colors.grey[800]
-                                              : Colors.grey.withOpacity(0.7)),
-                                  ),
-                                ),
-                              ),
-                            ),
-                            Container(
-                              margin: const EdgeInsets.symmetric(
-                                horizontal: 4.0,
-                              ),
-                              child: InkWell(
-                                onTap: provider.hasNextPage
-                                    ? () => provider.nextPage()
-                                    : null,
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    vertical: 8.0,
-                                    horizontal: 4,
-                                  ),
-                                  child: Icon(
-                                    HugeIcons.strokeRoundedArrowRight01,
-                                    size: 20,
-                                    color: provider.hasNextPage
-                                        ? (isDark
-                                              ? Colors.white70
-                                              : Colors.black87)
-                                        : (isDark
-                                              ? Colors.grey[800]
-                                              : Colors.grey.withOpacity(0.7)),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
+              // Search, filter chips and pagination
+              ListKanbanHeaderWidget(
+                title: 'Work Orders',
+                controller: _searchController,
+                selectedFilters: appliedWorkOrderChoices(
+                  statuses: provider.selectedStatuses,
+                  workCenterIds: provider.selectedWorkCenterIds,
                 ),
+                selectedGroupBy: provider.groupBy,
+                groupMap: groupTechnicalNames,
+                currentPageCount: provider.pageRange,
+                totalCount: '${provider.totalCount}',
+                displayedCount: provider.hasNextPage
+                    ? (provider.currentPage + 1) * WorkOrderService.itemsPerPage
+                    : provider.totalCount,
+                currentPage: provider.currentPage + 1,
+                isSearchLoading: provider.isSearching,
+                isPaginationLoading: provider.isPaginationLoading,
+                onPressed: () => openFilterGroupBySheet(context),
+                onPrevious: () => provider.previousPage(),
+                onNext: () => provider.nextPage(),
               ),
 
               // Main content area
               Expanded(
-                child: provider.groupBy != null
-                    ? _buildGroupedWorkOrdersList(isDark)
-                    : _buildWorkOrdersList(context),
+                child: RefreshIndicator(
+                  // Silent: the pull indicator is the feedback, and the rows stay
+                  // on screen instead of being swapped for the placeholder.
+                  onRefresh: () => provider.loadWorkOrders(silent: true),
+                  child: provider.groupBy != null
+                      ? _buildGroupedWorkOrdersList(isDark)
+                      : _buildWorkOrdersList(context),
+                ),
               ),
             ],
           ),
@@ -766,32 +385,19 @@ class _WorkOrderListPageState extends State<WorkOrderListPage> {
         title: 'Something went wrong',
         subtitle: 'Tap Retry to refresh',
         isDark: isDark,
-        button: OutlinedButton(
-          style: OutlinedButton.styleFrom(
-            foregroundColor: isDark ? Colors.white : AppStyle.primaryColor,
-            side: BorderSide(
-              color: isDark
-                  ? Colors.grey[600]!
-                  : AppStyle.primaryColor.withOpacity(0.3),
-            ),
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(8),
-            ),
-          ),
-          onPressed: () async {
-            context.read<WorkOrderProvider>().initialize();
-          },
-          child: Text(
-            'Retry',
-            style: TextStyle(
-              color: isDark ? Colors.white : AppStyle.primaryColor,
-              fontWeight: FontWeight.w400,
-            ),
-          ),
+        button: RetryButton(
+          onPressed: () => _initialize(context.read<WorkOrderProvider>()),
         ),
       ),
     );
+  }
+
+  /// Loads the page, and says so when a list its pickers need did not load.
+  Future<void> _initialize(WorkOrderProvider provider) async {
+    await provider.initialize();
+    final alert = provider.alertMessage;
+    if (!mounted || alert == null || provider.errorMessage != null) return;
+    CustomSnackbar.showError(context, alert);
   }
 
   /// Builds the grouped work orders list view when grouping is active
@@ -803,11 +409,14 @@ class _WorkOrderListPageState extends State<WorkOrderListPage> {
 
     return provider.hasError
         ? _buildErrorState(isDark)
-        : provider.isSearching || provider.isLoading
+        : provider.isSearching ||
+              provider.isLoading ||
+              provider.isPaginationLoading
         ? _buildShimmerListForSearch()
         : provider.workOrders.isEmpty
         ? _buildEmptyState(isDark)
         : ListView.builder(
+            physics: const AlwaysScrollableScrollPhysics(),
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
             itemCount: groupedItems.length,
             itemBuilder: (context, index) {
@@ -823,8 +432,8 @@ class _WorkOrderListPageState extends State<WorkOrderListPage> {
                   borderRadius: BorderRadius.circular(12),
                   border: Border.all(
                     color: isDark
-                        ? Colors.white.withOpacity(0.08)
-                        : Colors.black.withOpacity(0.06),
+                        ? Colors.white.withValues(alpha: 0.08)
+                        : Colors.black.withValues(alpha: 0.06),
                   ),
                 ),
                 child: Column(
@@ -882,7 +491,8 @@ class _WorkOrderListPageState extends State<WorkOrderListPage> {
                           ),
                           child: WorkOrderListTile(
                             workOrder: wo,
-                            isBlocked: blockedIds.contains(wo.id),
+                            isBlocked: wo.isBlocked,
+                            statusIsAuthoritative: provider.usesBlockedState,
                             isStarted: provider.isTimerRunning(wo.id),
                             realDuration: provider.isTimerRunning(wo.id)
                                 ? provider.getElapsedTime(wo.id)
@@ -898,6 +508,7 @@ class _WorkOrderListPageState extends State<WorkOrderListPage> {
                                 );
                                 ReviewService().trackSignificantEvent();
                                 Future.delayed(const Duration(seconds: 3), () {
+                                  if (!context.mounted) return;
                                   ReviewService().checkAndShowRating(context);
                                 });
                               } finally {
@@ -913,6 +524,7 @@ class _WorkOrderListPageState extends State<WorkOrderListPage> {
                                 await provider.pauseWorkOrder(wo.id);
                                 ReviewService().trackSignificantEvent();
                                 Future.delayed(const Duration(seconds: 3), () {
+                                  if (!context.mounted) return;
                                   ReviewService().checkAndShowRating(context);
                                 });
                               } finally {
@@ -925,9 +537,11 @@ class _WorkOrderListPageState extends State<WorkOrderListPage> {
                             onDone: () async {
                               setState(() => isDoneLoadingMap[wo.id] = true);
                               try {
+                                if (!await _qualityChecksDone(wo)) return;
                                 await provider.finishWorkOrder(wo.id);
                                 ReviewService().trackSignificantEvent();
                                 Future.delayed(const Duration(seconds: 3), () {
+                                  if (!context.mounted) return;
                                   ReviewService().checkAndShowRating(context);
                                 });
                               } finally {
@@ -938,8 +552,12 @@ class _WorkOrderListPageState extends State<WorkOrderListPage> {
                                 }
                               }
                             },
+                            onBlock: () => _handleBlockWorkOrder(wo),
+                            onUnblock: () => _handleUnblockWorkOrder(wo),
                             isLoading: isLoadingMap[wo.id] ?? false,
                             isDoneLoading: isDoneLoadingMap[wo.id] ?? false,
+                            isBlockActionLoading:
+                                isBlockActionLoadingMap[wo.id] ?? false,
                           ),
                         ),
                       ),
@@ -999,104 +617,50 @@ class _WorkOrderListPageState extends State<WorkOrderListPage> {
     );
   }
 
-  /// Builds shimmer placeholder list for search/filter loading states
-  Widget _buildShimmerListForSearch() {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    return ListView.builder(
-      padding: const EdgeInsets.symmetric(horizontal: 16),
-      itemCount: 6,
-      itemBuilder: (context, index) {
-        return Shimmer.fromColors(
-          baseColor: isDark ? const Color(0xFF2A2A2A) : Colors.grey[300]!,
-          highlightColor: isDark ? Colors.grey[700]! : Colors.grey.shade100,
-          child: Container(
-            margin: const EdgeInsets.only(bottom: 12),
-            height: 80,
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(12),
-            ),
-          ),
-        );
-      },
-    );
-  }
+  /// The placeholder shown whenever the list is waiting on the server: the
+  /// first load, a search, a filter or grouping change, a page turn, a retry.
+  Widget _buildShimmerListForSearch() => const WorkOrderListShimmer();
 
   /// Builds full-screen empty state with Lottie animation and optional clear filters button
+  ///
+  /// Uses [AlwaysScrollableScrollPhysics] so the shared [RefreshIndicator]
+  /// at the call site can still detect the pull gesture over this content.
   Widget _buildEmptyState(bool isDark) {
-    bool hasFilters =
-        provider.selectedStatuses.isNotEmpty || provider.groupBy != null;
-
-    return RefreshIndicator(
-      onRefresh: () => provider.loadWorkOrders(),
-      child: ListView(
-        physics: const AlwaysScrollableScrollPhysics(),
-        children: [
-          SizedBox(
-            height: MediaQuery.of(context).size.height * 0.6,
-            child: _buildCenteredLottie(
-              lottie: 'assets/empty_ghost.json',
-              title: 'No work orders found',
-              subtitle: hasFilters ? 'Try adjusting your filter' : null,
-              isDark: isDark,
-              button: hasFilters
-                  ? OutlinedButton(
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: isDark
-                            ? Colors.white
-                            : AppStyle.primaryColor,
-                        side: BorderSide(
-                          color: isDark
-                              ? Colors.grey[600]!
-                              : AppStyle.primaryColor.withOpacity(0.3),
-                        ),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 20,
-                          vertical: 12,
-                        ),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                      ),
-                      onPressed: () {
-                        provider.clearFilters();
-                        provider.setGroupBy(null);
-                        provider.loadWorkOrders();
-                      },
-                      child: Text(
-                        'Clear All Filters',
-                        style: TextStyle(
-                          color: isDark ? Colors.white : AppStyle.primaryColor,
-                          fontWeight: FontWeight.w400,
-                        ),
-                      ),
-                    )
-                  : null,
-            ),
-          ),
-        ],
-      ),
+    return NoResultsEmptyState(
+      emptyTitle: 'No work orders found',
+      showClearFilters:
+          provider.hasFiltersApplied ||
+          provider.groupBy != null ||
+          _searchController.text.isNotEmpty,
+      onClearFilters: () {
+        _searchController.clear();
+        provider.clearAll();
+      },
     );
   }
 
   /// Human-readable status label mapping
   String _humanStatus(String raw) {
+    final String fallback;
     switch (raw) {
       case 'pending':
-        return 'Waiting for another WO';
+        fallback = 'Waiting for another WO';
       case 'waiting':
-        return 'Waiting for Components';
+        fallback = 'Waiting for Components';
+      case 'blocked':
+        fallback = 'Blocked';
       case 'ready':
-        return 'Ready';
+        fallback = 'Ready';
       case 'progress':
-        return 'In Progress';
+        fallback = 'In Progress';
       case 'done':
-        return 'Finished';
+        fallback = 'Finished';
       case 'cancel':
-        return 'Cancelled';
+        fallback = 'Cancelled';
       default:
-        return raw;
+        fallback = raw;
     }
+    return WorkOrderStateLabels.text(raw, fallback);
   }
 
   List<Map<String, dynamic>> buildGroupedWorkOrders({
@@ -1114,14 +678,14 @@ class _WorkOrderListPageState extends State<WorkOrderListPage> {
           break;
 
         case 'workcenter_id':
-          groupKey = wo.workCenter?.trim().isNotEmpty == true
-              ? wo.workCenter!
+          groupKey = wo.workCenter.trim().isNotEmpty == true
+              ? wo.workCenter
               : 'None';
           break;
 
         case 'state':
-          if (wo.status != null && wo.status!.trim().isNotEmpty) {
-            groupKey = _humanStatus(wo.status!);
+          if (wo.status.trim().isNotEmpty) {
+            groupKey = _humanStatus(wo.status);
           } else {
             groupKey = 'None';
           }
@@ -1139,115 +703,122 @@ class _WorkOrderListPageState extends State<WorkOrderListPage> {
   }
 
   /// Builds the standard (non-grouped) work orders list view
+  ///
+  /// Wrapped by a single [RefreshIndicator] at the call site (shared with
+  /// the grouped view), so pull-to-refresh works consistently regardless of
+  /// grouping state.
   Widget _buildWorkOrdersList(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    return RefreshIndicator(
-      onRefresh: () => provider.loadWorkOrders(),
-      child: Column(
-        children: [
-          Expanded(
-            child: Stack(
-              children: [
-                Positioned.fill(
-                  child: provider.hasError
-                      ? _buildErrorState(isDark)
-                      : provider.isSearching || provider.isLoading
-                      ? _buildShimmerListForSearch()
-                      : provider.workOrders.isEmpty
-                      ? _buildEmptyState(isDark)
-                      : ListView.builder(
-                          padding: const EdgeInsets.symmetric(horizontal: 16),
-                          itemCount: provider.workOrders.length,
-                          itemBuilder: (context, index) {
-                            final wo = provider.workOrders[index];
+    return Column(
+      children: [
+        Expanded(
+          child: Stack(
+            children: [
+              Positioned.fill(
+                child: provider.hasError
+                    ? _buildErrorState(isDark)
+                    : provider.isSearching ||
+                          provider.isLoading ||
+                          provider.isPaginationLoading
+                    ? _buildShimmerListForSearch()
+                    : provider.workOrders.isEmpty
+                    ? _buildEmptyState(isDark)
+                    : ListView.builder(
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        itemCount: provider.workOrders.length,
+                        itemBuilder: (context, index) {
+                          final wo = provider.workOrders[index];
 
-                            final isLoading = isLoadingMap[wo.id] ?? false;
-                            final isDoneLoading =
-                                isDoneLoadingMap[wo.id] ?? false;
+                          final isLoading = isLoadingMap[wo.id] ?? false;
+                          final isDoneLoading =
+                              isDoneLoadingMap[wo.id] ?? false;
 
-                            return WorkOrderListTile(
-                              workOrder: wo,
-                              isBlocked: blockedIds.contains(wo.id),
-                              isStarted: provider.isTimerRunning(wo.id),
-                              realDuration: provider.isTimerRunning(wo.id)
-                                  ? provider.getElapsedTime(wo.id)
-                                  : provider.parseFormattedDuration(
-                                      wo.formattedDuration,
-                                    ),
-                              onStart: () async {
-                                setState(() => isLoadingMap[wo.id] = true);
-                                try {
-                                  final success = await provider.startWorkOrder(
-                                    wo.id,
+                          return WorkOrderListTile(
+                            workOrder: wo,
+                            isBlocked: wo.isBlocked,
+                            statusIsAuthoritative: provider.usesBlockedState,
+                            isStarted: provider.isTimerRunning(wo.id),
+                            realDuration: provider.isTimerRunning(wo.id)
+                                ? provider.getElapsedTime(wo.id)
+                                : provider.parseFormattedDuration(
                                     wo.formattedDuration,
+                                  ),
+                            onStart: () async {
+                              setState(() => isLoadingMap[wo.id] = true);
+                              try {
+                                final success = await provider.startWorkOrder(
+                                  wo.id,
+                                  wo.formattedDuration,
+                                );
+                                if (!context.mounted) return;
+                                if (!success && provider.alertMessage != null) {
+                                  CustomSnackbar.showError(
+                                    context,
+                                    provider.alertMessage!,
                                   );
-                                  if (!success &&
-                                      provider.alertMessage != null) {
-                                    CustomSnackbar.showError(
-                                      context,
-                                      provider.alertMessage!,
-                                    );
-                                  }
-                                } finally {
-                                  if (mounted) {
-                                    setState(() => isLoadingMap[wo.id] = false);
-                                  }
                                 }
-                              },
-                              onPause: () async {
-                                setState(() => isLoadingMap[wo.id] = true);
-                                try {
-                                  final success = await provider.pauseWorkOrder(wo.id);
-                                  if (!success &&
-                                      provider.alertMessage != null) {
-                                    CustomSnackbar.showError(
-                                      context,
-                                      provider.alertMessage!,
-                                    );
-                                  }
-                                } finally {
-                                  if (mounted) {
-                                    setState(() => isLoadingMap[wo.id] = false);
-                                  }
+                              } finally {
+                                if (mounted) {
+                                  setState(() => isLoadingMap[wo.id] = false);
                                 }
-                              },
-                              onDone: () async {
-                                setState(() => isDoneLoadingMap[wo.id] = true);
-                                try {
-                                  final success = await provider.finishWorkOrder(wo.id);
-                                  if (!success &&
-                                      provider.alertMessage != null) {
-                                    CustomSnackbar.showError(
-                                      context,
-                                      provider.alertMessage!,
-                                    );
-                                  }
-                                } finally {
-                                  if (mounted) {
-                                    setState(
-                                      () => isDoneLoadingMap[wo.id] = false,
-                                    );
-                                  }
+                              }
+                            },
+                            onPause: () async {
+                              setState(() => isLoadingMap[wo.id] = true);
+                              try {
+                                final success = await provider.pauseWorkOrder(
+                                  wo.id,
+                                );
+                                if (!context.mounted) return;
+                                if (!success && provider.alertMessage != null) {
+                                  CustomSnackbar.showError(
+                                    context,
+                                    provider.alertMessage!,
+                                  );
                                 }
-                              },
-                              isLoading: isLoading,
-                              isDoneLoading: isDoneLoading,
-                            );
-                          },
-                        ),
-                ),
-                if (provider.isPaginationLoading)
-                  Center(
-                    child: LoadingAnimationWidget.staggeredDotsWave(
-                      color: AppStyle.primaryColor,
-                      size: 50,
-                    ),
-                  ),
-              ],
-            ),
+                              } finally {
+                                if (mounted) {
+                                  setState(() => isLoadingMap[wo.id] = false);
+                                }
+                              }
+                            },
+                            onDone: () async {
+                              setState(() => isDoneLoadingMap[wo.id] = true);
+                              try {
+                                if (!await _qualityChecksDone(wo)) return;
+                                final success = await provider.finishWorkOrder(
+                                  wo.id,
+                                );
+                                if (!context.mounted) return;
+                                if (!success && provider.alertMessage != null) {
+                                  CustomSnackbar.showError(
+                                    context,
+                                    provider.alertMessage!,
+                                  );
+                                }
+                              } finally {
+                                if (mounted) {
+                                  setState(
+                                    () => isDoneLoadingMap[wo.id] = false,
+                                  );
+                                }
+                              }
+                            },
+                            onBlock: () => _handleBlockWorkOrder(wo),
+                            onUnblock: () => _handleUnblockWorkOrder(wo),
+                            isLoading: isLoading,
+                            isDoneLoading: isDoneLoading,
+                            isBlockActionLoading:
+                                isBlockActionLoadingMap[wo.id] ?? false,
+                          );
+                        },
+                      ),
+              ),
+            ],
           ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 }

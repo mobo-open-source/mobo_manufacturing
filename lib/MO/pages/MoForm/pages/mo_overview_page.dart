@@ -9,6 +9,9 @@ import '../bloc/mo_overview/mo_overview_state.dart';
 import '../models/mo_work_order.dart';
 import '../models/stock_move.dart';
 import '../service/pdf_generator.dart';
+import '../../../widgets/mo_page_error.dart';
+import '../../../widgets/shimmer_table_loading.dart';
+import '../../../../shared/widgets/safe_scaffold.dart';
 
 /// Full-screen overview page for a Manufacturing Order (MO).
 ///
@@ -56,7 +59,7 @@ class _MOOverviewPageState extends State<MOOverviewPage> {
         moveProducts: widget.moveProducts,
         workOrders: widget.workOrders,
       )..add(LoadMOOverviewEvent()),
-      child: Scaffold(
+      child: SafeScaffold(
         backgroundColor: isDark ? Colors.grey[900] : Colors.grey[50],
         appBar: AppBar(
           elevation: 0,
@@ -97,10 +100,7 @@ class _MOOverviewPageState extends State<MOOverviewPage> {
                   isDownloading = false;
                 });
               },
-              icon: Icon(
-                Icons.picture_as_pdf,
-                color: isDark ? Colors.white : AppStyle.primaryColor,
-              ),
+              icon: Icon(Icons.picture_as_pdf, color: AppStyle.primaryColor),
               label: Text(
                 "Download PDF",
                 style: TextStyle(
@@ -112,58 +112,45 @@ class _MOOverviewPageState extends State<MOOverviewPage> {
             const SizedBox(width: 12),
           ],
         ),
-        body: Padding(
-          padding: const EdgeInsets.all(16.0),
-          child: BlocBuilder<MOOverviewBloc, MOOverviewState>(
-            builder: (context, state) {
-              if (state is MOOverviewLoading) {
-                return Center(
-                  child: LoadingAnimationWidget.fourRotatingDots(
-                    color: isDark ? Colors.white : AppStyle.primaryColor,
-                    size: 50,
-                  ),
-                );
-              } else if (state is MOOverviewLoaded) {
-                return Stack(
-                  children: [
-                    // Main scrollable content
-                    SingleChildScrollView(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          // Header card (summary info)
-                          state.headerCard,
-                          // Materials/components table
-                          state.materialTable,
-                        ],
-                      ),
+        body: BlocBuilder<MOOverviewBloc, MOOverviewState>(
+          builder: (context, state) {
+            if (state is MOOverviewLoading) {
+              return const MoTablePageShimmer(withHeaderCard: true);
+            } else if (state is MOOverviewLoaded) {
+              return Stack(
+                children: [
+                  // Main scrollable content
+                  SingleChildScrollView(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        // Header card (summary info)
+                        state.headerCard,
+                        // Materials/components table
+                        state.materialTable,
+                      ],
                     ),
+                  ),
 
-                    // ─── Full-screen overlay during PDF generation ─────────────
-                    if (isDownloading)
-                      Positioned.fill(
-                        child: Center(
-                          child: LoadingAnimationWidget.fourRotatingDots(
-                            color: isDark ? Colors.white : AppStyle.primaryColor,
-                            size: 50,
-                          ),
+                  // ─── Full-screen overlay during PDF generation ─────────────
+                  if (isDownloading)
+                    Positioned.fill(
+                      child: Center(
+                        child: LoadingAnimationWidget.staggeredDotsWave(
+                          color: AppStyle.primaryColor,
+                          size: 50,
                         ),
                       ),
-                  ],
-                );
-              } else if (state is MOOverviewError) {
-                return Center(
-                  child: Text(
-                    'Error: ${state.message}',
-                    style: TextStyle(color: Colors.red),
-                  ),
-                );
-              }
+                    ),
+                ],
+              );
+            } else if (state is MOOverviewError) {
+              return MoPageError(state.message);
+            }
 
-              // Fallback for unhandled states
-              return const SizedBox.shrink();
-            },
-          ),
+            // Fallback for unhandled states
+            return const SizedBox.shrink();
+          },
         ),
       ),
     );

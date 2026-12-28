@@ -3,8 +3,11 @@ import 'dart:math' as math;
 import 'package:provider/provider.dart';
 
 import '../../../globals.dart';
+import '../../../shared/widgets/skeleton.dart';
 import '../providers/company_provider.dart';
 import 'mobo_checkbox.dart';
+import '../../../shared/widgets/mobo/mobo_loader.dart';
+import '../../../shared/widgets/mobo/mobo_theme.dart';
 
 /// Company selector dropdown widget.
 ///
@@ -47,43 +50,12 @@ class CompanySelectorWidget extends StatelessWidget {
     );
   }
 
-  /// Compact loading chip (used in app bars / header areas)
+  /// Compact loading chip (used in app bars / header areas): a shimmering pill
+  /// the size of the chip it stands in for.
   Widget _buildLoadingState(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-      decoration: BoxDecoration(
-        color: isDark ? Colors.grey[900] : Colors.white,
-        border: Border.all(
-          color: isDark
-              ? Colors.white.withOpacity(0.08)
-              : Colors.black.withOpacity(0.06),
-        ),
-        borderRadius: BorderRadius.circular(20),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          SizedBox(
-            width: 14,
-            height: 14,
-            child: CircularProgressIndicator(
-              strokeWidth: 2,
-              valueColor: AlwaysStoppedAnimation<Color>(
-                isDark ? Colors.white70 : Colors.black54,
-              ),
-            ),
-          ),
-          const SizedBox(width: 8),
-          Text(
-            'Loading...',
-            style: TextStyle(
-              fontSize: 12,
-              color: isDark ? Colors.white70 : Colors.black87,
-            ),
-          ),
-        ],
-      ),
+    return const SkeletonShimmer(
+      tone: SkeletonTone.slab,
+      child: SkeletonBar(width: 112, height: 30, radius: 20),
     );
   }
 
@@ -96,8 +68,8 @@ class CompanySelectorWidget extends StatelessWidget {
         color: isDark ? Colors.grey[900] : Colors.white,
         border: Border.all(
           color: isDark
-              ? Colors.white.withOpacity(0.08)
-              : Colors.black.withOpacity(0.06),
+              ? Colors.white.withValues(alpha: 0.08)
+              : Colors.black.withValues(alpha: 0.06),
         ),
         borderRadius: BorderRadius.circular(20),
       ),
@@ -124,66 +96,14 @@ class CompanySelectorWidget extends StatelessWidget {
 
   /// Main compact dropdown UI showing selected company
   Widget _buildCompactDropdown(BuildContext context, CompanyProvider provider) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final textColor = isDark ? Colors.white70 : Colors.black87;
     final rawName =
         provider.selectedCompany?['name']?.toString() ?? 'Select Company';
     final displayName = formatCompanyName(rawName);
 
-    return InkWell(
+    return _CompanyDropdownButton(
+      displayName: displayName,
+      isLoading: provider.isLoading || provider.isSwitching,
       onTap: () => _showDropdownMenu(context, provider),
-      borderRadius: BorderRadius.circular(20),
-      child: Container(
-        margin: EdgeInsets.zero,
-
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-        decoration: BoxDecoration(
-          color: isDark ? Colors.grey[900] : Colors.white,
-          border: Border.all(
-            color: isDark
-                ? Colors.white.withOpacity(0.08)
-                : Colors.black.withOpacity(0.06),
-          ),
-          borderRadius: BorderRadius.circular(20),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.max,
-          children: [
-            Icon(Icons.apartment_rounded, size: 16, color: textColor),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                displayName,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                softWrap: false,
-                style: TextStyle(
-                  fontSize: 13,
-                  color: textColor,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-            const SizedBox(width: 4),
-
-            /// Shows spinner during switching / loading
-            if (provider.isLoading || provider.isSwitching) ...[
-              SizedBox(
-                width: 14,
-                height: 14,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2,
-                  valueColor: AlwaysStoppedAnimation<Color>(
-                    isDark ? Colors.white60 : Colors.black45,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 4),
-            ],
-            Icon(Icons.keyboard_arrow_down_rounded, color: textColor, size: 18),
-          ],
-        ),
-      ),
     );
   }
 
@@ -191,7 +111,10 @@ class CompanySelectorWidget extends StatelessWidget {
   ///
   /// Mobile → BottomSheet
   /// Desktop → Positioned Popover Dialog
-  void _showDropdownMenu(BuildContext context, CompanyProvider provider) async {
+  Future<void> _showDropdownMenu(
+    BuildContext context,
+    CompanyProvider provider,
+  ) async {
     provider.initialize();
     final screenSize = MediaQuery.of(context).size;
 
@@ -210,11 +133,17 @@ class CompanySelectorWidget extends StatelessWidget {
                 top: Radius.circular(16),
               ),
             ),
-            padding: const EdgeInsets.only(top: 8, bottom: 16),
-            child: _CompanyDropdownContent(
-              provider: provider,
-              onCompanyChanged: onCompanyChanged,
-              width: screenSize.width,
+            child: SafeArea(
+              top: false,
+              child: Padding(
+                padding: const EdgeInsets.only(top: 8, bottom: 16),
+                child: _CompanyDropdownContent(
+                  provider: provider,
+                  onCompanyChanged: onCompanyChanged,
+                  width: screenSize.width,
+                  maxHeight: 480,
+                ),
+              ),
             ),
           );
         },
@@ -290,11 +219,13 @@ class _CompanyDropdownContent extends StatefulWidget {
   final CompanyProvider provider;
   final VoidCallback? onCompanyChanged;
   final double? width;
+  final double maxHeight;
 
   const _CompanyDropdownContent({
     required this.provider,
     this.onCompanyChanged,
     this.width,
+    this.maxHeight = 350,
   });
 
   @override
@@ -304,6 +235,9 @@ class _CompanyDropdownContent extends StatefulWidget {
 
 /// Handles temporary selection before applying to provider
 class _CompanyDropdownContentState extends State<_CompanyDropdownContent> {
+  /// Height of the Reset/Confirm footer (12 + 48 + 16).
+  static const double _footerHeight = 76;
+
   late int _tempSelectedCompanyId;
   late Set<int> _tempAllowedCompanyIds;
 
@@ -367,246 +301,370 @@ class _CompanyDropdownContentState extends State<_CompanyDropdownContent> {
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final primaryColor = Theme.of(context).primaryColor;
+
+    Widget buildRow(int index) {
+      final company = widget.provider.companies[index];
+      final companyId = company['id'] as int;
+      final companyName = company['name']?.toString() ?? '-';
+      final isActive = companyId == _tempSelectedCompanyId;
+      final isAllowed = _tempAllowedCompanyIds.contains(companyId);
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+        child: Material(
+          // The selected row is a brand tint in both themes.
+          color: isActive
+              ? primaryColor.withValues(alpha: 0.1)
+              : Colors.transparent,
+          borderRadius: BorderRadius.circular(14),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(14),
+            onTap: _applying
+                ? null
+                : () {
+                    setState(() {
+                      _tempSelectedCompanyId = companyId;
+
+                      // Odoo behavior: When you switch active company, it must be in allowed list
+                      _tempAllowedCompanyIds.add(companyId);
+                    });
+                  },
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      companyName,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: isActive
+                            ? FontWeight.w600
+                            : FontWeight.normal,
+                        color: isDark ? Colors.white : Colors.black87,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  // Sized as in mobo Billing's company sheet: a larger tick
+                  // in a 28dp slot, kept a little in from the row's edge.
+                  SizedBox(
+                    width: 28,
+                    height: 28,
+                    child: MoboCheckbox(
+                      value: isAllowed,
+                      onChanged: _applying
+                          ? null
+                          : (companyId == _tempSelectedCompanyId)
+                          ? null
+                          // active company cannot be unchecked
+                          : (val) {
+                              setState(() {
+                                if (val == true) {
+                                  _tempAllowedCompanyIds.add(companyId);
+                                } else {
+                                  _tempAllowedCompanyIds.remove(companyId);
+                                }
+                              });
+                            },
+                      size: 26,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    final footer = Container(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+      child: Row(
+        children: [
+          Expanded(
+            child: SizedBox(
+              height: 48,
+              child: OutlinedButton(
+                onPressed: _applying
+                    ? null
+                    : () {
+                        setState(() {
+                          _tempSelectedCompanyId =
+                              widget.provider.selectedCompanyId ?? -1;
+                          _tempAllowedCompanyIds = widget
+                              .provider
+                              .selectedAllowedCompanyIds
+                              .toSet();
+                        });
+                      },
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: primaryColor,
+                  side: BorderSide(color: primaryColor, width: 1.2),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(AppRadius.sm),
+                  ),
+                ),
+                child: const Text(
+                  'Reset',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                    color: AppStyle.primaryColor,
+                  ),
+                ),
+              ),
+            ),
+          ),
+
+          const SizedBox(width: 12),
+          Expanded(
+            child: SizedBox(
+              height: 48,
+              child: ElevatedButton(
+                onPressed: () {
+                  final noActiveChange =
+                      _tempSelectedCompanyId ==
+                      widget.provider.selectedCompanyId;
+                  final noAllowedChange = _setEquals(
+                    _tempAllowedCompanyIds,
+                    widget.provider.selectedAllowedCompanyIds.toSet(),
+                  );
+                  final disabled =
+                      _applying ||
+                      widget.provider.isSwitching ||
+                      (noActiveChange && noAllowedChange);
+                  if (!disabled) {
+                    _onConfirm();
+                  }
+                },
+                style: ElevatedButton.styleFrom(
+                  elevation: 0,
+                  backgroundColor: primaryColor,
+                  foregroundColor: Colors.white,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(AppRadius.sm),
+                  ),
+                ),
+                child: _applying
+                    ? Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: const [
+                          SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              valueColor: AlwaysStoppedAnimation<Color>(
+                                Colors.white,
+                              ),
+                            ),
+                          ),
+                          SizedBox(width: 8),
+                          Text(
+                            'Applying...',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      )
+                    : const Text(
+                        'Confirm',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
 
     return Container(
       width: widget.width ?? 280,
-      constraints: const BoxConstraints(maxHeight: 350),
+      constraints: BoxConstraints(maxHeight: widget.maxHeight),
       decoration: BoxDecoration(
         color: isDark ? const Color(0xFF2D2D2D) : Colors.white,
         borderRadius: BorderRadius.circular(8),
       ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (widget.provider.error != null)
-            Container(
-              margin: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-              padding: const EdgeInsets.all(8),
-              decoration: BoxDecoration(
-                color: Colors.red.withOpacity(0.08),
-                borderRadius: BorderRadius.circular(6),
-                border: Border.all(color: Colors.red.withOpacity(0.25)),
-              ),
-              child: Row(
-                children: [
-                  const Icon(Icons.error_outline, color: Colors.red, size: 16),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      widget.provider.error!,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: isDark ? Colors.white70 : Colors.black87,
-                      ),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
+      // The footer stays pinned under the list — unless the window (a phone in
+      // landscape with the keyboard up) leaves too little height for both, when
+      // it scrolls with the list instead of being squeezed out.
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final pinFooter = constraints.maxHeight >= _footerHeight + 96;
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (widget.provider.error != null)
+                Container(
+                  margin: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: StatusColors.red.withValues(alpha: 0.08),
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(
+                      color: StatusColors.red.withValues(alpha: 0.25),
                     ),
                   ),
-                ],
-              ),
-            ),
-          Flexible(
-            child: ListView.builder(
-              shrinkWrap: true,
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              itemCount: widget.provider.companies.length,
-              itemBuilder: (context, index) {
-                final company = widget.provider.companies[index];
-                final companyId = company['id'] as int;
-                final companyName = company['name']?.toString() ?? '-';
-
-                final isActive = companyId == _tempSelectedCompanyId;
-                final isAllowed = _tempAllowedCompanyIds.contains(companyId);
-
-                return Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  child: Material(
-                    color: isActive
-                        ? (isDark
-                              ? Colors.white.withOpacity(0.1)
-                              : AppStyle.primaryColor.withOpacity(0.1))
-                        : Colors.transparent,
-                    borderRadius: BorderRadius.circular(8),
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(8),
-                      onTap: _applying
-                          ? null
-                          : () {
-                              setState(() {
-                                _tempSelectedCompanyId = companyId;
-                                _tempAllowedCompanyIds.add(companyId);
-                              });
-                            },
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 8,
-                        ),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                companyName,
-                                style: TextStyle(
-                                  fontSize: 14,
-                                  fontWeight: isActive
-                                      ? FontWeight.w600
-                                      : FontWeight.normal,
-                                  color: isDark
-                                      ? Colors.white70
-                                      : Colors.black87,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 12),
-                            SizedBox(
-                              width: 20,
-                              height: 20,
-                              child: MoboCheckbox(
-                                value: isAllowed,
-                                onChanged: _applying
-                                    ? null
-                                    : (companyId == _tempSelectedCompanyId)
-                                    ? null
-                                    : (val) {
-                                        setState(() {
-                                          if (val == true) {
-                                            _tempAllowedCompanyIds.add(
-                                              companyId,
-                                            );
-                                          } else {
-                                            _tempAllowedCompanyIds.remove(
-                                              companyId,
-                                            );
-                                          }
-                                        });
-                                      },
-                                size: 18,
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                          ],
-                        ),
+                  child: Row(
+                    children: [
+                      const Icon(
+                        Icons.error_outline,
+                        color: StatusColors.red,
+                        size: 16,
                       ),
-                    ),
-                  ),
-                );
-              },
-            ),
-          ),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-
-            child: Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton(
-                    onPressed: _applying
-                        ? null
-                        : () {
-                            setState(() {
-                              _tempSelectedCompanyId =
-                                  widget.provider.selectedCompanyId ?? -1;
-                              _tempAllowedCompanyIds = widget
-                                  .provider
-                                  .selectedAllowedCompanyIds
-                                  .toSet();
-                            });
-                            Navigator.pop(context);
-                          },
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: isDark ? Colors.white : Colors.black87,
-                      minimumSize: const Size(double.infinity, 36),
-                      padding: EdgeInsets.zero,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(6),
-                      ),
-                      side: BorderSide(
-                        color: isDark ? Colors.grey[600]! : Colors.grey[300]!,
-                      ),
-                    ),
-                    child: Text(
-                      'Reset',
-                      style: TextStyle(
-                        fontSize: 13,
-                        color: isDark ? Colors.white : Colors.black,
-                        fontWeight: FontWeight.normal,
-                      ),
-                    ),
-                  ),
-                ),
-
-                const SizedBox(width: 12),
-                Expanded(
-                  child: ElevatedButton(
-                    onPressed: () {
-                      final noActiveChange =
-                          _tempSelectedCompanyId ==
-                          widget.provider.selectedCompanyId;
-                      final noAllowedChange = _setEquals(
-                        _tempAllowedCompanyIds,
-                        widget.provider.selectedAllowedCompanyIds.toSet(),
-                      );
-
-                      final disabled =
-                          _applying ||
-                          widget.provider.isSwitching ||
-                          (noActiveChange && noAllowedChange);
-                      if (!disabled) {
-                        _onConfirm();
-                      }
-                    },
-                    style: ElevatedButton.styleFrom(
-                      minimumSize: const Size(double.infinity, 36),
-                      backgroundColor: isDark
-                          ? Colors.white
-                          : AppStyle.primaryColor,
-                      foregroundColor: Colors.white,
-                      padding: EdgeInsets.zero,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(6),
-                      ),
-                    ),
-                    child: _applying
-                        ? Row(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              SizedBox(
-                                width: 14,
-                                height: 14,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  valueColor: AlwaysStoppedAnimation<Color>(
-                                    isDark ? Colors.black : Colors.white,
-                                  ),
-                                ),
-                              ),
-                              SizedBox(width: 8),
-                              Text(
-                                'Applying...',
-                                style: TextStyle(
-                                  color: isDark ? Colors.black : Colors.white,
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ],
-                          )
-                        : Text(
-                            'Confirm',
-                            style: TextStyle(
-                              color: isDark ? Colors.black : Colors.white,
-                              fontWeight: FontWeight.w600,
-                              fontSize: 13,
-                            ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          widget.provider.error!,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: isDark ? Colors.white70 : Colors.black87,
                           ),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-              ],
-            ),
+
+              Flexible(
+                child: pinFooter
+                    ? ListView.builder(
+                        key: Key("listview"),
+                        shrinkWrap: true,
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        itemCount: widget.provider.companies.length,
+                        itemBuilder: (context, index) => buildRow(index),
+                      )
+                    : ListView(
+                        key: Key("listview"),
+                        shrinkWrap: true,
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        children: [
+                          for (
+                            var i = 0;
+                            i < widget.provider.companies.length;
+                            i++
+                          )
+                            buildRow(i),
+                          footer,
+                        ],
+                      ),
+              ),
+
+              if (pinFooter) footer,
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// The compact "San Francisco ▾"-style button. Its own [State] so the
+/// trailing chevron can invert to point up for as long as the dropdown it
+/// opens (a bottom sheet on mobile, a popover on desktop) stays open — both
+/// are awaited [Future]s from [onTap], not a widget this button itself
+/// builds, so tracking "open" needs its own flag rather than reading it off
+/// an ancestor.
+class _CompanyDropdownButton extends StatefulWidget {
+  final String displayName;
+  final bool isLoading;
+  final Future<void> Function() onTap;
+
+  const _CompanyDropdownButton({
+    required this.displayName,
+    required this.isLoading,
+    required this.onTap,
+  });
+
+  @override
+  State<_CompanyDropdownButton> createState() => _CompanyDropdownButtonState();
+}
+
+class _CompanyDropdownButtonState extends State<_CompanyDropdownButton> {
+  bool _isOpen = false;
+
+  Future<void> _handleTap() async {
+    setState(() => _isOpen = true);
+    try {
+      await widget.onTap();
+    } finally {
+      if (mounted) setState(() => _isOpen = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final textColor = isDark ? Colors.white70 : Colors.black87;
+
+    return InkWell(
+      onTap: _handleTap,
+      borderRadius: BorderRadius.circular(20),
+      child: Container(
+        margin: EdgeInsets.zero,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        decoration: BoxDecoration(
+          color: isDark ? Colors.grey[900] : Colors.white,
+          border: Border.all(
+            color: isDark
+                ? Colors.white.withValues(alpha: 0.08)
+                : Colors.black.withValues(alpha: 0.06),
           ),
-        ],
+          borderRadius: BorderRadius.circular(20),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.max,
+          children: [
+            Icon(Icons.apartment_rounded, size: 16, color: textColor),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                widget.displayName,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                softWrap: false,
+                style: TextStyle(
+                  fontSize: 13,
+                  color: textColor,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            const SizedBox(width: 4),
+
+            /// Shows spinner during switching / loading
+            if (widget.isLoading) ...[
+              SizedBox(
+                width: 14,
+                height: 14,
+                child: MoboLoader(
+                  color: isDark ? Colors.white60 : Colors.black45,
+                ),
+              ),
+              const SizedBox(width: 4),
+            ],
+            AnimatedRotation(
+              turns: _isOpen ? 0.5 : 0,
+              duration: const Duration(milliseconds: 180),
+              child: Icon(
+                Icons.keyboard_arrow_down_rounded,
+                color: textColor,
+                size: 18,
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

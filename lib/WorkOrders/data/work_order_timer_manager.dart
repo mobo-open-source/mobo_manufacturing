@@ -96,4 +96,15 @@ class WorkOrderTimerManager {
 
   /// Checks whether a specific work order is currently running (has active timer)
   bool isRunning(int id) => _startTimes.containsKey(id);
+
+  /// Drops every tracked timer.
+  ///
+  /// This manager is a singleton, so it outlives the widget tree and would
+  /// otherwise carry the previous account's running work orders into the next
+  /// one — where those ids belong to different records, or to none at all.
+  void clearAll() {
+    _startTimes.clear();
+    _elapsedDurations.clear();
+    _isStarted = false;
+  }
 }

@@ -1,8 +1,9 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import '../../shared/widgets/mobo/mobo_theme.dart';
+import '../../shared/widgets/mobo/mobo_list_card.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
-import 'package:hugeicons/hugeicons.dart';
 import 'package:lottie/lottie.dart';
 import 'package:mobo_manufacturing_app/Scrap/pages/scrap_detail_page.dart';
 import 'package:provider/provider.dart';
@@ -12,12 +13,15 @@ import '../../Dashboard/infrastructure/profile_refresh_bus.dart';
 import '../../core/company/infrastructure/company_refresh_bus.dart';
 import '../../core/company/providers/company_provider.dart';
 import '../../core/providers/motion_provider.dart';
-import '../../globals.dart';
+import '../../shared/widgets/filter_group_widget.dart';
+import '../../shared/widgets/list_kanban_header_widget.dart';
+import '../../shared/widgets/skeleton.dart';
 import '../bloc/scrap_bloc.dart';
 import '../bloc/scrap_event.dart';
 import '../bloc/scrap_state.dart';
 import '../model/scrap.dart';
 import '../service/scrap_service.dart';
+import '../../shared/widgets/no_results_empty_state.dart';
 
 /// Main page displaying the list of Scrap items (stock.scrap records).
 ///
@@ -40,7 +44,6 @@ class _ScrapListPageState extends State<ScrapListPage> {
   int _currentPage = 0;
   bool _isPaginationLoading = false;
   final TextEditingController _searchController = TextEditingController();
-  String _searchText = '';
   bool isFilterApplied = false;
   Timer? _debounce;
 
@@ -49,27 +52,46 @@ class _ScrapListPageState extends State<ScrapListPage> {
   int? selectedProductId;
   Map<String, dynamic>? selectedProduct;
 
-  // Date & product filters
-  DateTime? _filterDate;
-  int? _filterProductId;
-
   // UI filter/group badges state
   bool hasFilters = false;
   bool hasGroupBy = false;
 
-  // Filter options (technical names for Odoo domain)
-  final Map<String, String> filterTechnicalNames = {
-    "Done": "done",
-    "Draft": "draft",
+  /// Filters offered by the sheet, grouped into the sections it renders as
+  /// separate chip rows.
+  static const Map<String, Map<String, String>> _filterSections = {
+    "Status": {"Draft": "draft", "Done": "done"},
   };
 
-  // Grouping options
-  final Map<String, String> groupTechnicalNames = {
-    "Product": "product",
-    "Location": "location",
-    "Scrap Location": "scrap",
-    "Transfer": "transfer",
-    "Manufacturing Order": "mo",
+  /// Group-by options. A null `value` is the "None" entry.
+  static const Map<String, Map<String, dynamic>> _groupSections = {
+    "None": {"value": null},
+    "Product": {
+      "value": "product",
+      "description": "Cluster scrap entries by the product scrapped",
+    },
+    "Location": {
+      "value": "location",
+      "description": "Cluster scrap entries by the source location",
+    },
+    "Scrap Location": {
+      "value": "scrap",
+      "description": "Cluster scrap entries by the destination scrap location",
+    },
+    "Transfer": {
+      "value": "transfer",
+      "description": "Cluster scrap entries by the related transfer",
+    },
+    "Manufacturing Order": {
+      "value": "mo",
+      "description": "Cluster scrap entries by the related manufacturing order",
+    },
+  };
+
+  /// Label → technical name, used for the group chip in the list header.
+  static final Map<String, String> groupTechnicalNames = {
+    for (final entry in _groupSections.entries)
+      if (entry.value["value"] != null)
+        entry.key: entry.value["value"] as String,
   };
 
   @override
@@ -77,30 +99,48 @@ class _ScrapListPageState extends State<ScrapListPage> {
     super.initState();
     _loadProducts();
 
+    /// The bloc is shared app-wide and outlives this page — the dashboard
+    /// disposes the page on every tab switch — so what it holds can be both
+    /// empty (after an account change) and stale (a scrap registered from a
+    /// manufacturing order never passes through here). `RefreshScrap` refetches
+    /// the current page with its filters intact and without emitting
+    /// `ScrapLoading`, so the list stays on screen while it runs.
+    final bloc = context.read<ScrapBloc>();
+    final current = bloc.state;
+    if (current is ScrapLoaded) {
+      if (current.search?.isNotEmpty ?? false) {
+        /// Leaving the tab ends the search. The box is rebuilt empty with this
+        /// page, so a list still filtered by the last visit's search would be
+        /// showing results for something the box doesn't say. Back to page 0
+        /// without it — the bloc keeps the other filters and grouping —
+        /// behind the loading state, so the old results don't sit under an
+        /// empty box.
+        _isPaginationLoading = true;
+        bloc.add(const LoadScrapItems(page: 0, search: ''));
+      } else {
+        bloc.add(const RefreshScrap());
+      }
+    } else if (bloc.state is ScrapInitial) {
+      bloc.add(const LoadScrapItems(page: 0));
+    }
+
     // Live search with debounce
     _searchController.addListener(() {
       final text = _searchController.text;
       if (_debounce?.isActive ?? false) _debounce!.cancel();
       _debounce = Timer(const Duration(milliseconds: 400), () {
-        _searchText = text;
-        _applyFilters(page: 0);
+        _applyFilters(page: 0, search: text);
       });
     });
   }
 
-  /// Applies current search + filter + page settings by dispatching LoadScrapItems event
-  void _applyFilters({required int page}) {
+  /// Loads [page] — of the new [search] when one is given, otherwise of the
+  /// current one. The bloc keeps the filters and grouping.
+  void _applyFilters({required int page, String? search}) {
     setState(() {
       _isPaginationLoading = true;
     });
-    context.read<ScrapBloc>().add(
-      LoadScrapItems(
-        page: page,
-        search: _searchText.isEmpty ? null : _searchText,
-        productId: _filterProductId,
-        date: _filterDate,
-      ),
-    );
+    context.read<ScrapBloc>().add(LoadScrapItems(page: page, search: search));
   }
 
   /// Loads all available products from Odoo for filter dropdown
@@ -108,6 +148,11 @@ class _ScrapListPageState extends State<ScrapListPage> {
     final odooScrapService = ScrapService();
     await odooScrapService.initializeClient();
     final productResponse = await odooScrapService.loadProduct();
+
+    /// Started from `initState`, and the dashboard disposes this page as soon as
+    /// another tab is selected — so the request can outlive the widget.
+    if (!mounted) return;
+
     setState(() {
       productItem = productResponse ?? [];
     });
@@ -155,288 +200,29 @@ class _ScrapListPageState extends State<ScrapListPage> {
       backgroundColor: Colors.transparent,
       builder: (_) => StatefulBuilder(
         builder: (context, setDialogState) {
-          final isDark = Theme.of(context).brightness == Brightness.dark;
-          final groupMap = groupTechnicalNames;
-
-          return Container(
-            height: MediaQuery.of(context).size.height * 0.8,
-            decoration: BoxDecoration(
-              color: isDark ? const Color(0xFF232323) : Colors.white,
-              borderRadius: const BorderRadius.vertical(
-                top: Radius.circular(16),
-              ),
-            ),
-            child: DefaultTabController(
-              length: 2,
-              child: Column(
-                children: [
-                  // Header
-                  Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 20,
-                      vertical: 16,
-                    ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            'Filter & Group By',
-                            style: TextStyle(
-                              color: isDark ? Colors.white : Colors.black87,
-                              fontSize: 18,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                        IconButton(
-                          onPressed: () => Navigator.of(context).pop(),
-                          icon: Icon(
-                            Icons.close,
-                            color: isDark ? Colors.white : Colors.black54,
-                          ),
-                          splashRadius: 20,
-                        ),
-                      ],
-                    ),
-                  ),
-
-                  // Tab bar
-                  Container(
-                    margin: const EdgeInsets.symmetric(horizontal: 16),
-                    decoration: BoxDecoration(
-                      color: isDark ? Colors.grey[800] : Colors.grey[100],
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: TabBar(
-                      indicator: BoxDecoration(
-                        color: isDark
-                            ? Color(0xFF2A2A2A)
-                            : AppStyle.primaryColor,
-                        borderRadius: BorderRadius.circular(10),
-                        boxShadow: [
-                          BoxShadow(
-                            color: isDark
-                                ? Color(0xFF2A2A2A).withOpacity(0.3)
-                                : AppStyle.primaryColor.withOpacity(0.3),
-                            blurRadius: 8,
-                            offset: const Offset(0, 2),
-                          ),
-                        ],
-                      ),
-                      indicatorPadding: const EdgeInsets.all(4),
-                      indicatorSize: TabBarIndicatorSize.tab,
-                      dividerColor: Colors.transparent,
-                      labelColor: Colors.white,
-                      unselectedLabelColor: isDark
-                          ? Colors.grey[400]
-                          : Colors.grey[600],
-                      labelStyle: TextStyle(
-                        fontWeight: FontWeight.w600,
-                        fontSize: 14,
-                      ),
-                      unselectedLabelStyle: TextStyle(
-                        fontWeight: FontWeight.w500,
-                        fontSize: 14,
-                      ),
-                      tabs: [
-                        Tab(height: 48, text: "Filter"),
-                        Tab(height: 48, text: "Group By"),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-
-                  // Tab content
-                  Expanded(
-                    child: TabBarView(
-                      children: [
-                        Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 20),
-                          child: Wrap(
-                            spacing: 8,
-                            runSpacing: 8,
-                            children: filterTechnicalNames.keys.map((label) {
-                              final tech = filterTechnicalNames[label]!;
-                              final selected = tempFilters.contains(tech);
-
-                              return FilterChip(
-                                label: Text(
-                                  label,
-                                  style: TextStyle(
-                                    fontSize: 13,
-                                    color: selected
-                                        ? Colors.white
-                                        : (isDark
-                                              ? Colors.white70
-                                              : Colors.black87),
-                                  ),
-                                ),
-                                selected: selected,
-                                selectedColor: isDark
-                                    ? Color(0xFF131313)
-                                    : AppStyle.primaryColor,
-                                backgroundColor: isDark
-                                    ? const Color(0xFF2A2A2A)
-                                    : Colors.white,
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(8),
-                                ),
-                                checkmarkColor: Colors.white,
-                                onSelected: (val) {
-                                  setDialogState(() {
-                                    if (val) {
-                                      tempFilters.add(tech);
-                                    } else {
-                                      tempFilters.remove(tech);
-                                    }
-                                  });
-                                },
-                              );
-                            }).toList(),
-                          ),
-                        ),
-
-                        ListView(
-                          padding: const EdgeInsets.all(20),
-                          children: groupMap.keys.map((label) {
-                            final tech = groupMap[label]!;
-                            final isSelected = tempGroupBy == tech;
-
-                            return Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                GestureDetector(
-                                  onTap: () {
-                                    setDialogState(() {
-                                      tempGroupBy = tech;
-                                    });
-                                  },
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      vertical: 8,
-                                    ),
-                                    margin: const EdgeInsets.only(
-                                      bottom: 6,
-                                      left: 12,
-                                    ),
-                                    child: Row(
-                                      children: [
-                                        Icon(
-                                          isSelected
-                                              ? Icons.radio_button_checked
-                                              : Icons.radio_button_unchecked,
-                                          color: isSelected
-                                              ? (isDark
-                                                    ? Colors.white
-                                                    : AppStyle.primaryColor)
-                                              : Colors.grey,
-                                          size: 22,
-                                        ),
-                                        const SizedBox(width: 12),
-                                        Text(
-                                          label,
-                                          style: TextStyle(
-                                            color: isDark
-                                                ? Colors.white70
-                                                : Colors.black87,
-                                            fontSize: 15,
-                                            fontWeight: FontWeight.w500,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            );
-                          }).toList(),
-                        ),
-                      ],
-                    ),
-                  ),
-
-                  // Action buttons (Clear All + Apply)
-                  Container(
-                    padding: const EdgeInsets.all(20),
-                    decoration: BoxDecoration(
-                      color: isDark ? Colors.grey[850] : Colors.grey[50],
-                      border: Border(
-                        top: BorderSide(
-                          color: isDark ? Colors.grey[700]! : Colors.grey[200]!,
-                        ),
-                      ),
-                    ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: OutlinedButton(
-                            onPressed: () {
-                              Navigator.pop(context);
-                              bloc.add(
-                                ClearScrapFilters(),
-                              );
-                            },
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: isDark
-                                  ? Colors.white
-                                  : Colors.black87,
-                              side: BorderSide(
-                                color: isDark
-                                    ? Colors.grey[600]!
-                                    : Colors.grey[300]!,
-                              ),
-                              padding: const EdgeInsets.symmetric(vertical: 12),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(8),
-                              ),
-                            ),
-                            child: Text(
-                              'Clear All',
-                              style: TextStyle(
-                                color: isDark ? Colors.white : Colors.black,
-                                fontWeight: FontWeight.normal,
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          flex: 2,
-                          child: ElevatedButton(
-                            onPressed: () {
-                              bloc.add(
-                                ApplyScrapFiltersAndGroup(
-                                  statusFilters: tempFilters,
-                                  groupBy: tempGroupBy,
-                                ),
-                              );
-                              Navigator.pop(context);
-                            },
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: isDark
-                                  ? Colors.white
-                                  : AppStyle.primaryColor,
-                              foregroundColor: Colors.white,
-                              padding: const EdgeInsets.symmetric(vertical: 12),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(8),
-                              ),
-                            ),
-                            child: Text(
-                              'Apply',
-                              style: TextStyle(
-                                color: isDark ? Colors.black : Colors.white,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
+          return FilterGroupWidget(
+            title: 'Scrap',
+            setDialogState: setDialogState,
+            filterMap: _filterSections,
+            groupMap: _groupSections,
+            tempFilters: tempFilters,
+            tempGroupBy: tempGroupBy,
+            onGroupByChanged: (value) => tempGroupBy = value,
+            onDateUnitChanged: (_) {},
+            onClear: () {
+              Navigator.pop(context);
+              _searchController.clear();
+              bloc.add(ClearScrapFilters());
+            },
+            onSubmit: () {
+              bloc.add(
+                ApplyScrapFiltersAndGroup(
+                  statusFilters: tempFilters,
+                  groupBy: tempGroupBy,
+                ),
+              );
+              Navigator.pop(context);
+            },
           );
         },
       ),
@@ -492,6 +278,38 @@ class _ScrapListPageState extends State<ScrapListPage> {
     );
   }
 
+  /// Builds the search / filter / pagination header shown above every state.
+  ///
+  /// [state] is null while the first page is still loading, in which case the
+  /// counts and chips are simply empty.
+  Widget _buildScrapHeader(ScrapLoaded? state) {
+    final total = state?.totalCount ?? 0;
+    final page = state?.currentPage ?? _currentPage;
+
+    // Records listed up to and including the current page — drives the
+    // "next page" arrow.
+    final listed = total == 0
+        ? 0
+        : ((page + 1) * ScrapBloc.itemsPerPage).clamp(0, total);
+
+    return ListKanbanHeaderWidget(
+      title: 'Scrap',
+      controller: _searchController,
+      selectedFilters: state?.statusFilters ?? const [],
+      selectedGroupBy: state?.groupBy,
+      groupMap: groupTechnicalNames,
+      currentPageCount: state == null ? '0' : _pageRange(state),
+      totalCount: '$total',
+      displayedCount: listed,
+      currentPage: page + 1,
+      isSearchLoading: state == null,
+      isPaginationLoading: _isPaginationLoading,
+      onPressed: () => openFilterGroupBySheet(context),
+      onPrevious: page > 0 ? () => _loadPage(page - 1) : () {},
+      onNext: listed < total ? () => _loadPage(page + 1) : () {},
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
@@ -506,62 +324,9 @@ class _ScrapListPageState extends State<ScrapListPage> {
         if (state is ScrapLoading || _isPaginationLoading) {
           return Column(
             children: [
-              Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16.0,
-                  vertical: 10.0,
-                ),
-                child: Container(
-                  width: double.infinity,
-                  decoration: BoxDecoration(
-                    boxShadow: [
-                      BoxShadow(
-                        color: const Color(0xFF000000).withOpacity(0.05),
-                        offset: const Offset(0, 6),
-                        blurRadius: 16,
-                        spreadRadius: 2,
-                      ),
-                    ],
-                    borderRadius: BorderRadius.circular(12),
-                    color: isDark
-                        ? const Color(0xFF2A2A2A)
-                        : const Color(0xffF8FAFB),
-                    border: Border.all(color: Colors.transparent, width: 1),
-                  ),
-                  child: TextField(
-                    controller: _searchController,
-                    decoration: InputDecoration(
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 8,
-                      ),
-                      hintText: 'Search Scrap Items...',
-                      hintStyle: TextStyle(
-                        color: isDark ? Colors.white : const Color(0xff1E1E1E),
-                        fontWeight: FontWeight.w400,
-                        fontSize: 15,
-                      ),
-                      prefixIcon: IconButton(
-                        icon: Icon(
-                          HugeIcons.strokeRoundedFilterHorizontal,
-                          color: isDark ? Colors.grey[400] : Colors.grey[600],
-                          size: 18,
-                        ),
-                        tooltip: 'Filter by status',
-                        onPressed: () => openFilterGroupBySheet(context),
-                      ),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: BorderSide.none,
-                      ),
-                      focusedBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: BorderSide(color: AppStyle.primaryColor),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
+              // Keep the counts/chips while paginating — `state` is still the
+              // previously loaded page in that case.
+              _buildScrapHeader(state is ScrapLoaded ? state : null),
 
               Expanded(
                 child: ListView.builder(
@@ -582,36 +347,12 @@ class _ScrapListPageState extends State<ScrapListPage> {
               title: 'Something went wrong',
               subtitle: 'Tap Retry to refresh',
               isDark: isDark,
-              button: OutlinedButton(
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: isDark
-                      ? Colors.white
-                      : AppStyle.primaryColor,
-                  side: BorderSide(
-                    color: isDark
-                        ? Colors.grey[600]!
-                        : AppStyle.primaryColor.withOpacity(0.3),
-                  ),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 20,
-                    vertical: 12,
-                  ),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                ),
+              button: RetryButton(
                 onPressed: () async {
                   await context.read<CompanyProvider>().initialize();
                   ProfileRefreshBus.notifyProfileRefresh();
                   CompanyRefreshBus.notify();
                 },
-                child: Text(
-                  'Retry',
-                  style: TextStyle(
-                    color: isDark ? Colors.white : AppStyle.primaryColor,
-                    fontWeight: FontWeight.w400,
-                  ),
-                ),
               ),
             ),
           );
@@ -622,359 +363,21 @@ class _ScrapListPageState extends State<ScrapListPage> {
 
           return Column(
             children: [
-              Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16.0,
-                  vertical: 10.0,
-                ),
-                child: Container(
-                  width: double.infinity,
-                  decoration: BoxDecoration(
-                    boxShadow: [
-                      BoxShadow(
-                        color: const Color(0xFF000000).withOpacity(0.05),
-                        offset: const Offset(0, 6),
-                        blurRadius: 16,
-                        spreadRadius: 2,
-                      ),
-                    ],
-                    borderRadius: BorderRadius.circular(12),
-                    color: isDark
-                        ? const Color(0xFF2A2A2A)
-                        : const Color(0xffF8FAFB),
-                    border: Border.all(color: Colors.transparent, width: 1),
-                  ),
-                  child: TextField(
-                    controller: _searchController,
-                    decoration: InputDecoration(
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 8,
-                      ),
-                      hintText: 'Search Scrap Items...',
-                      hintStyle: TextStyle(
-                        color: isDark ? Colors.white : const Color(0xff1E1E1E),
-                        fontWeight: FontWeight.w400,
-                        fontSize: 15,
-                      ),
-                      prefixIcon: IconButton(
-                        icon: Icon(
-                          HugeIcons.strokeRoundedFilterHorizontal,
-                          color: isDark ? Colors.grey[400] : Colors.grey[600],
-                          size: 18,
-                        ),
-                        tooltip: 'Filter by status',
-                        onPressed: () => openFilterGroupBySheet(context),
-                      ),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: BorderSide.none,
-                      ),
-                      focusedBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: BorderSide(color: AppStyle.primaryColor),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(
-                    minWidth: MediaQuery.of(context).size.width - 35,
-                  ),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 16.0),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Builder(
-                          builder: (context) {
-                            hasFilters = state.statusFilters.isNotEmpty;
-                            hasGroupBy = (state.groupBy?.isNotEmpty ?? false);
-
-                            if (!hasFilters && !hasGroupBy) {
-                              return Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 4,
-                                  vertical: 6,
-                                ),
-                                child: Text(
-                                  "No filters applied",
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: isDark
-                                        ? Colors.white70
-                                        : Colors.black54,
-                                    fontWeight: FontWeight.w500,
-                                  ),
-                                ),
-                              );
-                            }
-
-                            String? groupDisplayName;
-                            if (hasGroupBy) {
-                              final groupMap = {
-                                "Product": "product",
-                                "Status": "status",
-                                "Procurement Group": "group",
-                              };
-
-                              groupDisplayName = groupMap.keys.firstWhere(
-                                (key) => groupMap[key] == state.statusFilters,
-                                orElse: () =>
-                                    state.groupBy!.replaceAll('_', ' '),
-                              );
-                            }
-                            return Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                if (hasFilters)
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 8,
-                                      vertical: 4,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: isDark
-                                          ? Colors.white70
-                                          : Colors.black,
-                                      borderRadius: BorderRadius.circular(12),
-                                    ),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Text(
-                                          state.statusFilters.length.toString(),
-                                          style: TextStyle(
-                                            fontSize: 12,
-                                            color: isDark
-                                                ? Colors.black
-                                                : Colors.white,
-                                            fontWeight: FontWeight.w500,
-                                          ),
-                                        ),
-                                        const SizedBox(width: 4),
-                                        Text(
-                                          "Active",
-                                          style: TextStyle(
-                                            fontSize: 12,
-                                            color: isDark
-                                                ? Colors.black
-                                                : Colors.white,
-                                            fontWeight: FontWeight.w500,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                if (hasGroupBy) ...[
-                                  if (hasFilters) const SizedBox(width: 8),
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 8,
-                                      vertical: 4,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: isDark
-                                          ? Colors.white70
-                                          : Colors.black,
-                                      borderRadius: BorderRadius.circular(12),
-                                    ),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Icon(
-                                          HugeIcons.strokeRoundedLayer,
-                                          size: 16,
-                                          color: isDark
-                                              ? Colors.black
-                                              : Colors.white,
-                                        ),
-                                        const SizedBox(width: 6),
-                                        Text(
-                                          groupDisplayName ?? "Group",
-                                          style: TextStyle(
-                                            fontSize: 12,
-                                            color: isDark
-                                                ? Colors.black
-                                                : Colors.white,
-                                            fontWeight: FontWeight.w500,
-                                          ),
-                                          overflow: TextOverflow.ellipsis,
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ],
-                              ],
-                            );
-                          },
-                        ),
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 6,
-                              ),
-                              decoration: BoxDecoration(
-                                color: isDark
-                                    ? Colors.grey[800]
-                                    : Colors.grey[100],
-                                borderRadius: BorderRadius.circular(20),
-                                border: Border.all(
-                                  color: isDark
-                                      ? Colors.grey[700]!
-                                      : Colors.grey[300]!,
-                                  width: 1,
-                                ),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Text(
-                                    _pageRange(state),
-                                    style: TextStyle(
-                                      color: isDark
-                                          ? Colors.white70
-                                          : Colors.black87,
-                                      fontSize: 14,
-                                    ),
-                                  ),
-                                  Text(
-                                    '/',
-                                    style: TextStyle(
-                                      color: isDark
-                                          ? Colors.white70
-                                          : Colors.black87,
-                                      fontSize: 14,
-                                    ),
-                                  ),
-                                  Text(
-                                    '${state.totalCount}',
-                                    style: TextStyle(
-                                      color: isDark
-                                          ? Colors.white70
-                                          : Colors.black87,
-                                      fontSize: 14,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-
-                            Container(
-                              margin: const EdgeInsets.symmetric(
-                                horizontal: 4.0,
-                              ),
-                              child: InkWell(
-                                onTap: _currentPage > 0
-                                    ? () => _loadPage(_currentPage - 1)
-                                    : null,
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    vertical: 8.0,
-                                    horizontal: 4,
-                                  ),
-                                  child: Icon(
-                                    HugeIcons.strokeRoundedArrowLeft01,
-                                    size: 20,
-                                    color: state.currentPage > 0
-                                        ? (isDark
-                                              ? Colors.white
-                                              : Colors.black87)
-                                        : (isDark
-                                              ? Colors.grey[600]
-                                              : Colors.grey[400]),
-                                  ),
-                                ),
-                              ),
-                            ),
-                            Container(
-                              margin: const EdgeInsets.symmetric(
-                                horizontal: 4.0,
-                              ),
-                              child: InkWell(
-                                onTap:
-                                    (_currentPage + 1) *
-                                            ScrapBloc.itemsPerPage <
-                                        state.totalCount
-                                    ? () => _loadPage(_currentPage + 1)
-                                    : null,
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    vertical: 8.0,
-                                    horizontal: 4,
-                                  ),
-                                  child: Icon(
-                                    HugeIcons.strokeRoundedArrowRight01,
-                                    size: 20,
-                                    color:
-                                        (_currentPage + 1) *
-                                                ScrapBloc.itemsPerPage <
-                                            state.totalCount
-                                        ? (isDark
-                                              ? Colors.white70
-                                              : Colors.black87)
-                                        : (isDark
-                                              ? Colors.grey[800]
-                                              : Colors.grey.withOpacity(0.7)),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
+              _buildScrapHeader(state),
 
               Expanded(
                 child: RefreshIndicator(
                   onRefresh: () async => _loadPage(0),
-                  child: _buildCenteredLottie(
-                    lottie: 'assets/empty_ghost.json',
-                    title: 'No scrap items found',
-                    subtitle: hasFilters ? 'Try adjusting your filter' : null,
-                    isDark: isDark,
-                    button: hasFilters
-                        ? OutlinedButton(
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: isDark
-                                  ? Colors.white
-                                  : AppStyle.primaryColor,
-                              side: BorderSide(
-                                color: isDark
-                                    ? Colors.grey[600]!
-                                    : AppStyle.primaryColor.withOpacity(0.3),
-                              ),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 20,
-                                vertical: 12,
-                              ),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(8),
-                              ),
-                            ),
-                            onPressed: () {
-                              context.read<ScrapBloc>().add(ClearScrapFilters());
-                            },
-                            child: Text(
-                              'Clear All Filters',
-                              style: TextStyle(
-                                color: isDark
-                                    ? Colors.white
-                                    : AppStyle.primaryColor,
-                                fontWeight: FontWeight.w400,
-                              ),
-                            ),
-                          )
-                        : null,
+                  child: NoResultsEmptyState(
+                    emptyTitle: 'No scrap orders found',
+                    showClearFilters:
+                        hasFilters ||
+                        hasGroupBy ||
+                        _searchController.text.isNotEmpty,
+                    onClearFilters: () {
+                      _searchController.clear();
+                      context.read<ScrapBloc>().add(ClearScrapFilters());
+                    },
                   ),
                 ),
               ),
@@ -987,328 +390,14 @@ class _ScrapListPageState extends State<ScrapListPage> {
           final items = state.items;
           return Column(
             children: [
-              Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16.0,
-                  vertical: 10.0,
-                ),
-                child: Container(
-                  width: double.infinity,
-                  decoration: BoxDecoration(
-                    boxShadow: [
-                      BoxShadow(
-                        color: const Color(0xFF000000).withOpacity(0.05),
-                        offset: const Offset(0, 6),
-                        blurRadius: 16,
-                        spreadRadius: 2,
-                      ),
-                    ],
-                    borderRadius: BorderRadius.circular(12),
-                    color: isDark
-                        ? const Color(0xFF2A2A2A)
-                        : const Color(0xffF8FAFB),
-                    border: Border.all(color: Colors.transparent, width: 1),
-                  ),
-                  child: TextField(
-                    controller: _searchController,
-                    decoration: InputDecoration(
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 8,
-                      ),
-                      hintText: 'Search Scrap Items...',
-                      hintStyle: TextStyle(
-                        color: isDark ? Colors.white : const Color(0xff1E1E1E),
-                        fontWeight: FontWeight.w400,
-                        fontSize: 15,
-                      ),
-                      prefixIcon: IconButton(
-                        icon: Icon(
-                          HugeIcons.strokeRoundedFilterHorizontal,
-                          color: isDark ? Colors.grey[400] : Colors.grey[600],
-                          size: 18,
-                        ),
-                        tooltip: 'Filter by status',
-                        onPressed: () => openFilterGroupBySheet(context),
-                      ),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: BorderSide.none,
-                      ),
-                      focusedBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: BorderSide(color: AppStyle.primaryColor),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-
-              // Pagination & badges
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(
-                    minWidth: MediaQuery.of(context).size.width - 35,
-                  ),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 16.0),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Builder(
-                          builder: (context) {
-                            hasFilters = state.statusFilters.isNotEmpty;
-                            hasGroupBy = (state.groupBy?.isNotEmpty ?? false);
-
-                            if (!hasFilters && !hasGroupBy) {
-                              return Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 4,
-                                  vertical: 6,
-                                ),
-                                child: Text(
-                                  "No filters applied",
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: isDark
-                                        ? Colors.white70
-                                        : Colors.black54,
-                                    fontWeight: FontWeight.w500,
-                                  ),
-                                ),
-                              );
-                            }
-
-                            String? groupDisplayName;
-                            if (hasGroupBy) {
-                              final groupMap = {
-                                "Product": "product",
-                                "Status": "status",
-                                "Procurement Group": "group",
-                              };
-
-                              groupDisplayName = groupMap.keys.firstWhere(
-                                (key) => groupMap[key] == state.statusFilters,
-                                orElse: () =>
-                                    state.groupBy!.replaceAll('_', ' '),
-                              );
-                            }
-                            return Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                if (hasFilters)
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 8,
-                                      vertical: 4,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: isDark
-                                          ? Colors.white70
-                                          : Colors.black,
-                                      borderRadius: BorderRadius.circular(12),
-                                    ),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Text(
-                                          state.statusFilters.length.toString(),
-                                          style: TextStyle(
-                                            fontSize: 12,
-                                            color: isDark
-                                                ? Colors.black
-                                                : Colors.white,
-                                            fontWeight: FontWeight.w500,
-                                          ),
-                                        ),
-                                        const SizedBox(width: 4),
-                                        Text(
-                                          "Active",
-                                          style: TextStyle(
-                                            fontSize: 12,
-                                            color: isDark
-                                                ? Colors.black
-                                                : Colors.white,
-                                            fontWeight: FontWeight.w500,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                if (hasGroupBy) ...[
-                                  if (hasFilters) const SizedBox(width: 8),
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 8,
-                                      vertical: 4,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: isDark
-                                          ? Colors.white70
-                                          : Colors.black,
-                                      borderRadius: BorderRadius.circular(12),
-                                    ),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Icon(
-                                          HugeIcons.strokeRoundedLayer,
-                                          size: 16,
-                                          color: isDark
-                                              ? Colors.black
-                                              : Colors.white,
-                                        ),
-                                        const SizedBox(width: 6),
-                                        Text(
-                                          groupDisplayName ?? "Group",
-                                          style: TextStyle(
-                                            fontSize: 12,
-                                            color: isDark
-                                                ? Colors.black
-                                                : Colors.white,
-                                            fontWeight: FontWeight.w500,
-                                          ),
-                                          overflow: TextOverflow.ellipsis,
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ],
-                              ],
-                            );
-                          },
-                        ),
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 6,
-                              ),
-                              decoration: BoxDecoration(
-                                color: isDark
-                                    ? Colors.grey[800]
-                                    : Colors.grey[100],
-                                borderRadius: BorderRadius.circular(20),
-                                border: Border.all(
-                                  color: isDark
-                                      ? Colors.grey[700]!
-                                      : Colors.grey[300]!,
-                                  width: 1,
-                                ),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Text(
-                                    _pageRange(state),
-                                    style: TextStyle(
-                                      color: isDark
-                                          ? Colors.white70
-                                          : Colors.black87,
-                                      fontSize: 14,
-                                    ),
-                                  ),
-                                  Text(
-                                    '/',
-                                    style: TextStyle(
-                                      color: isDark
-                                          ? Colors.white70
-                                          : Colors.black87,
-                                      fontSize: 14,
-                                    ),
-                                  ),
-                                  Text(
-                                    '${state.totalCount}',
-                                    style: TextStyle(
-                                      color: isDark
-                                          ? Colors.white70
-                                          : Colors.black87,
-                                      fontSize: 14,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-
-                            Container(
-                              margin: const EdgeInsets.symmetric(
-                                horizontal: 4.0,
-                              ),
-                              child: InkWell(
-                                onTap: _currentPage > 0
-                                    ? () => _loadPage(_currentPage - 1)
-                                    : null,
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    vertical: 8.0,
-                                    horizontal: 4,
-                                  ),
-                                  child: Icon(
-                                    HugeIcons.strokeRoundedArrowLeft01,
-                                    size: 20,
-                                    color: state.currentPage > 0
-                                        ? (isDark
-                                              ? Colors.white
-                                              : Colors.black87)
-                                        : (isDark
-                                              ? Colors.grey[600]
-                                              : Colors.grey[400]),
-                                  ),
-                                ),
-                              ),
-                            ),
-                            Container(
-                              margin: const EdgeInsets.symmetric(
-                                horizontal: 4.0,
-                              ),
-                              child: InkWell(
-                                onTap:
-                                    (_currentPage + 1) *
-                                            ScrapBloc.itemsPerPage <
-                                        state.totalCount
-                                    ? () => _loadPage(_currentPage + 1)
-                                    : null,
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    vertical: 8.0,
-                                    horizontal: 4,
-                                  ),
-                                  child: Icon(
-                                    HugeIcons.strokeRoundedArrowRight01,
-                                    size: 20,
-                                    color:
-                                        (_currentPage + 1) *
-                                                ScrapBloc.itemsPerPage <
-                                            state.totalCount
-                                        ? (isDark
-                                              ? Colors.white70
-                                              : Colors.black87)
-                                        : (isDark
-                                              ? Colors.grey[800]
-                                              : Colors.grey.withOpacity(0.7)),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
+              _buildScrapHeader(state),
               Expanded(
-                child:
-                    state is ScrapLoaded &&
-                        state.isGrouped &&
-                        state.groupedItems.isNotEmpty
+                child: state.isGrouped && state.groupedItems.isNotEmpty
                     ? _buildGroupedList(state, isDark)
                     : RefreshIndicator(
                         onRefresh: () async => _loadPage(0),
                         child: ListView.builder(
+                          padding: const EdgeInsets.fromLTRB(16, 8, 16, 88),
                           itemCount: items.length,
                           itemBuilder: (c, i) => _buildScrapCard(
                             c,
@@ -1350,8 +439,8 @@ class _ScrapListPageState extends State<ScrapListPage> {
               borderRadius: BorderRadius.circular(12),
               border: Border.all(
                 color: isDark
-                    ? Colors.white.withOpacity(0.08)
-                    : Colors.black.withOpacity(0.06),
+                    ? Colors.white.withValues(alpha: 0.08)
+                    : Colors.black.withValues(alpha: 0.06),
               ),
               boxShadow: [
                 if (!isDark)
@@ -1359,7 +448,7 @@ class _ScrapListPageState extends State<ScrapListPage> {
                     blurRadius: 16,
                     spreadRadius: 2,
                     offset: const Offset(0, 6),
-                    color: Colors.black.withOpacity(0.08),
+                    color: Colors.black.withValues(alpha: 0.08),
                   ),
               ],
             ),
@@ -1418,6 +507,7 @@ class _ScrapListPageState extends State<ScrapListPage> {
                       item,
                       () async =>
                           context.read<ScrapBloc>().add(const RefreshScrap()),
+                      margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
                     ),
                   ),
               ],
@@ -1428,62 +518,44 @@ class _ScrapListPageState extends State<ScrapListPage> {
     );
   }
 
-  /// Builds shimmer placeholder for a single scrap list item during loading
+  /// Builds shimmer placeholder for a single scrap list item during loading.
+  ///
+  /// The shimmer wraps the whole card, so it sweeps over the card as one block
+  /// (like the MO and work order lists) instead of over each line inside it.
+  /// The rows are only there to give the card the height of a real one.
   Widget _buildShimmer(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    return Card(
-      color: isDark ? Colors.grey[900] : Colors.white,
-      elevation: 4,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-      child: Padding(
-        padding: const EdgeInsets.all(12.0),
-        child: Shimmer.fromColors(
-          baseColor: isDark ? Colors.grey[800]! : Colors.grey[300]!,
-          highlightColor: isDark ? Colors.grey[700]! : Colors.grey[100]!,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
+    return Shimmer.fromColors(
+      baseColor: ShimmerPalette.base(context),
+      highlightColor: ShimmerPalette.highlight(context),
+      child: Container(
+        margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(child: Container(height: 16, color: Colors.white)),
+                const SizedBox(width: 8),
+                Container(height: 16, width: 60, color: Colors.white),
+              ],
+            ),
+            const SizedBox(height: 8),
+            for (var i = 0; i < 3; i++) ...[
+              if (i > 0) const SizedBox(height: 4),
               Row(
                 children: [
-                  Expanded(child: Container(height: 16, color: Colors.grey)),
-                  const SizedBox(width: 8),
-                  Container(height: 16, width: 60, color: Colors.grey),
-                ],
-              ),
-              const SizedBox(height: 8),
-
-              Row(
-                children: [
-                  const Icon(Icons.category, size: 16, color: Colors.grey),
+                  const SizedBox(width: 16, height: 16),
                   const SizedBox(width: 4),
-                  Expanded(child: Container(height: 14, color: Colors.grey)),
-                ],
-              ),
-              const SizedBox(height: 4),
-
-              Row(
-                children: [
-                  const Icon(Icons.date_range, size: 16, color: Colors.grey),
-                  const SizedBox(width: 4),
-                  Expanded(child: Container(height: 14, color: Colors.grey)),
-                ],
-              ),
-              const SizedBox(height: 4),
-
-              Row(
-                children: [
-                  const Icon(
-                    Icons.confirmation_num,
-                    size: 16,
-                    color: Colors.grey,
-                  ),
-                  const SizedBox(width: 4),
-                  Expanded(child: Container(height: 14, color: Colors.grey)),
+                  Expanded(child: Container(height: 14, color: Colors.white)),
                 ],
               ),
             ],
-          ),
+          ],
         ),
       ),
     );
@@ -1493,23 +565,24 @@ class _ScrapListPageState extends State<ScrapListPage> {
   Widget _buildScrapCard(
     BuildContext context,
     ScrapItem scrap,
-    Future<void> Function() refreshScrap,
-  ) {
+    Future<void> Function() refreshScrap, {
+    EdgeInsetsGeometry margin = const EdgeInsets.only(bottom: 12),
+  }) {
     String statusText;
     Color statusColor;
 
     switch (scrap.status.toLowerCase()) {
       case 'draft':
         statusText = 'Draft';
-        statusColor = Colors.blue;
+        statusColor = StatusColors.orange;
         break;
       case 'done':
         statusText = 'Done';
-        statusColor = Colors.green;
+        statusColor = StatusColors.green;
         break;
       default:
         statusText = scrap.status.toUpperCase();
-        statusColor = Colors.grey;
+        statusColor = StatusColors.grey;
     }
 
     String formattedDate;
@@ -1520,10 +593,10 @@ class _ScrapListPageState extends State<ScrapListPage> {
     } else {
       formattedDate = 'N/A';
     }
-    final isDark = Theme.of(context).brightness == Brightness.dark;
     final motionProvider = Provider.of<MotionProvider>(context, listen: false);
 
-    return GestureDetector(
+    return MoboListCard(
+      margin: margin,
       onTap: () {
         Navigator.of(context).push(
           PageRouteBuilder(
@@ -1545,112 +618,22 @@ class _ScrapListPageState extends State<ScrapListPage> {
           ),
         );
       },
-      child: Container(
-        decoration: BoxDecoration(
-          color: isDark ? Colors.grey[850] : Colors.white,
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(
-            color: isDark ? Colors.grey[850]! : Colors.grey[200]!,
-            width: 0.5,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          MoboListCardHeader(
+            title: scrap.name,
+            badges: [StatusColors.buildStatusBadge(statusText, statusColor)],
           ),
-          boxShadow: [
-            BoxShadow(
-              color: const Color(0xFF000000).withOpacity(0.05),
-              offset: const Offset(0, 6),
-              blurRadius: 16,
-              spreadRadius: 2,
+          MoboListCardLine('Product: ${scrap.product}', top: 8),
+          // Lot/serial is only meaningful for tracked products.
+          if (scrap.lot.isNotEmpty)
+            MoboListCardLine(
+              '${scrap.isSerialTracked ? 'Serial' : 'Lot'}: ${scrap.lot}',
             ),
-          ],
-        ),
-        margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-        child: Padding(
-          padding: const EdgeInsets.all(12.0),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      scrap.name,
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.bold,
-                        color: isDark ? Colors.white : AppStyle.primaryColor,
-                      ),
-                    ),
-                  ),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 4,
-                    ),
-                    decoration: BoxDecoration(
-                      color: statusColor.withOpacity(0.1),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Text(
-                      statusText,
-                      style: TextStyle(
-                        color: statusColor,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Row(
-                children: [
-                  const Icon(Icons.category, size: 16, color: Colors.grey),
-                  const SizedBox(width: 4),
-                  Text(
-                    'Product: ${scrap.product}',
-                    style: TextStyle(
-                      fontWeight: FontWeight.w500,
-                      fontSize: 13,
-                      color: isDark ? Colors.white54 : Colors.black54,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 4),
-              Row(
-                children: [
-                  const Icon(Icons.date_range, size: 16, color: Colors.grey),
-                  const SizedBox(width: 4),
-                  Text(
-                    'Date: $formattedDate',
-                    style: TextStyle(
-                      fontWeight: FontWeight.w500,
-                      fontSize: 13,
-                      color: isDark ? Colors.white54 : Colors.black54,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 4),
-              Row(
-                children: [
-                  const Icon(
-                    Icons.confirmation_num,
-                    size: 16,
-                    color: Colors.grey,
-                  ),
-                  const SizedBox(width: 4),
-                  Text(
-                    'Quantity: ${scrap.quantity}',
-                    style: TextStyle(
-                      fontWeight: FontWeight.w500,
-                      fontSize: 13,
-                      color: isDark ? Colors.white54 : Colors.black54,
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
+          MoboListCardLine('Quantity: ${scrap.quantityLabel}'),
+          MoboListCardFooter(label: 'Date', value: formattedDate),
+        ],
       ),
     );
   }

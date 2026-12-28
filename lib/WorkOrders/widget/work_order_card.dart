@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../../globals.dart';
 import '../model/work_order.dart';
+import '../service/work_order_state_labels.dart';
 
 /// Card widget displaying a single Work Order (mrp.workorder) in list views.
 ///
@@ -79,6 +80,10 @@ class WorkOrderCard extends StatelessWidget {
         statusText = 'Waiting for Components';
         statusColor = Colors.amber;
         break;
+      case 'blocked':
+        statusText = 'Blocked';
+        statusColor = Colors.amber;
+        break;
       case 'ready':
         statusText = 'Ready';
         statusColor = Colors.blue;
@@ -99,7 +104,8 @@ class WorkOrderCard extends StatelessWidget {
         statusText = workOrder.status.toUpperCase();
         statusColor = Colors.grey;
     }
-    final isDark = Theme.of(context).brightness == Brightness.dark;
+    // The server's own name for the state.
+    statusText = WorkOrderStateLabels.text(workOrder.status, statusText);
 
     return Card(
       elevation: 4,
@@ -116,9 +122,10 @@ class WorkOrderCard extends StatelessWidget {
                 Expanded(
                   child: Text(
                     "Operation: ${workOrder.operation}",
-                    style: TextStyle(fontWeight: FontWeight.bold,
+                    style: TextStyle(
+                      fontWeight: FontWeight.bold,
                       fontSize: 16,
-                      color: isDark ? Colors.white : AppStyle.primaryColor,
+                      color: AppStyle.primaryColor,
                     ),
                   ),
                 ),
@@ -128,12 +135,13 @@ class WorkOrderCard extends StatelessWidget {
                     vertical: 4,
                   ),
                   decoration: BoxDecoration(
-                    color: statusColor.withOpacity(0.2),
+                    color: statusColor.withValues(alpha: 0.2),
                     borderRadius: BorderRadius.circular(12),
                   ),
                   child: Text(
                     statusText,
-                    style: TextStyle(color: statusColor,
+                    style: TextStyle(
+                      color: statusColor,
                       fontWeight: FontWeight.bold,
                     ),
                   ),
@@ -202,7 +210,7 @@ class WorkOrderCard extends StatelessWidget {
                     ElevatedButton(
                       onPressed: onStart,
                       style: ElevatedButton.styleFrom(
-                        backgroundColor: isDark? Colors.white: AppStyle.primaryColor,
+                        backgroundColor: AppStyle.primaryColor,
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(8),
                         ),
@@ -210,7 +218,8 @@ class WorkOrderCard extends StatelessWidget {
 
                       child: Text(
                         'Start',
-                        style: TextStyle(color: isDark? Colors.black: Colors.white,
+                        style: TextStyle(
+                          color: Colors.white,
                           fontWeight: FontWeight.bold,
                         ),
                       ),
@@ -221,7 +230,7 @@ class WorkOrderCard extends StatelessWidget {
                       style: ElevatedButton.styleFrom(
                         backgroundColor: Colors.transparent,
                         side: BorderSide(
-                          color: isDark? Colors.white: AppStyle.primaryColor,
+                          color: AppStyle.primaryColor,
                           width: 2,
                         ),
                         shape: RoundedRectangleBorder(
@@ -231,7 +240,8 @@ class WorkOrderCard extends StatelessWidget {
                       ),
                       child: Text(
                         'Pause',
-                        style: TextStyle(color: isDark? Colors.white: AppStyle.primaryColor,
+                        style: TextStyle(
+                          color: AppStyle.primaryColor,
                           fontWeight: FontWeight.bold,
                         ),
                       ),
@@ -242,14 +252,15 @@ class WorkOrderCard extends StatelessWidget {
                     ElevatedButton(
                       onPressed: onDone,
                       style: ElevatedButton.styleFrom(
-                        backgroundColor: isDark? Colors.white: AppStyle.primaryColor,
+                        backgroundColor: AppStyle.primaryColor,
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(8),
                         ),
                       ),
                       child: Text(
                         'Done',
-                        style: TextStyle(color: isDark? Colors.black: Colors.white,
+                        style: TextStyle(
+                          color: Colors.white,
                           fontWeight: FontWeight.bold,
                         ),
                       ),

@@ -3,6 +3,7 @@ import '../../models/stock_move.dart';
 import '../../service/mo_form_service.dart';
 import 'traceability_event.dart';
 import 'traceability_state.dart';
+import '../../../../../shared/utils/odoo_error.dart';
 
 /// BLoC responsible for loading traceability-related data for a Manufacturing Order.
 ///
@@ -54,14 +55,25 @@ class TraceabilityBloc extends Bloc<TraceabilityEvent, TraceabilityState> {
         moveLines.add(lines);
       }
 
+      // `lot_producing_id` up to Odoo 18, `lot_producing_ids` from 19.
+      final producedLot = await odooMoService.producedLotLabel(moItem[0]);
+
       emit(
         TraceabilityLoaded(
           productDetails: productDetails,
           moveLines: moveLines,
+          producedLot: producedLot,
         ),
       );
     } catch (e) {
-      emit(TraceabilityError(message: e.toString()));
+      emit(
+        TraceabilityError(
+          message: odooErrorMessage(
+            e,
+            fallback: 'Could not load the traceability data. Please try again.',
+          ),
+        ),
+      );
     }
   }
 }

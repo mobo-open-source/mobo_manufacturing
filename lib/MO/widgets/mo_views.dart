@@ -46,11 +46,13 @@ class _MoViewsState extends State<MoViews> {
                 CircleAvatar(
                   radius: 22,
                   backgroundColor: isSelected
-                      ? (isDark ? Colors.grey.shade700 : AppStyle.primaryColor)
+                      ? AppStyle.primaryColor
                       : (isDark ? Colors.grey.shade800 : Colors.grey.shade300),
                   child: Icon(
                     view["icon"],
-                    color: isSelected ? Colors.white : Colors.black54,
+                    color: isSelected
+                        ? Colors.white
+                        : (isDark ? Colors.white70 : Colors.black54),
                   ),
                 ),
                 const SizedBox(height: 4),
@@ -62,7 +64,7 @@ class _MoViewsState extends State<MoViews> {
                         ? FontWeight.bold
                         : FontWeight.normal,
                     color: isSelected
-                        ? (isDark ? Colors.white : AppStyle.primaryColor)
+                        ? (AppStyle.primaryColor)
                         : (isDark ? Colors.white70 : Colors.black54),
                   ),
                 ),

@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_background_service/flutter_background_service.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:google_fonts/google_fonts.dart';
@@ -14,24 +16,52 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../Dashboard/services/app_bootstrapper.dart';
 import '../../MO/pages/MoList/service/hive/models.dart';
 import '../../core/company/session/company_session_manager.dart';
+import '../../core/navigation/flow_navigation.dart';
 import '../../core/providers/motion_provider.dart';
 import '../../core/security/secure_storage_service.dart';
-import '../../globals.dart';
+import '../../core/security/server_trust.dart';
+import '../../core/security/session_store.dart';
+import '../../core/session/previous_account.dart';
+import '../../shared/utils/database_expiry.dart';
+import '../../shared/widgets/access_denied_dialog.dart';
+import '../../shared/widgets/module_missing_dialog.dart';
 import '../services/app_install_check.dart';
-import '../services/common_storage_service.dart';
+import '../services/auth_service.dart';
+import '../services/odoo_server_database.dart';
 import '../services/storage_service.dart';
+import '../services/totp_login_service.dart';
+
+/// Why the code screen closed itself without signing anyone in, returned
+/// through `Navigator.pop` so the screen that opened it decides what to show.
+enum TotpRejection {
+  /// The account's database has expired.
+  databaseExpired,
+}
 
 /// Two-Factor Authentication (TOTP) verification screen.
 ///
-/// Receives login credentials and server details from previous login step.
-/// Handles hidden web login flow, TOTP verification, session extraction,
-/// module validation, and navigation to dashboard on success.
+/// Receives login credentials and server details from the previous login step,
+/// answers Odoo's `/web/login/totp` challenge, and persists the resulting
+/// session before navigating to the dashboard.
 class TotpPage extends StatefulWidget {
   final String serverUrl;
   final String database;
   final String username;
   final String password;
   final String protocol;
+
+  /// Whether the code was asked for while adding another account from
+  /// Configuration, rather than for a fresh sign-in.
+  ///
+  /// It decides where a refused account (no Manufacturing module, or a user who
+  /// may not use it) leaves the user: a fresh sign-in has no account to go back
+  /// to and ends at the login screen, but here the account they were already
+  /// using must still be there, so the flow returns to Configuration.
+  final bool isAddingAccount;
+
+  /// The account that was signed in before this one was added, put back if the
+  /// new one is refused after it has already signed in.
+  final PreviousAccount? previousAccount;
 
   const TotpPage({
     super.key,
@@ -40,6 +70,8 @@ class TotpPage extends StatefulWidget {
     required this.username,
     required this.password,
     required this.protocol,
+    this.isAddingAccount = false,
+    this.previousAccount,
   });
 
   @override
@@ -48,36 +80,140 @@ class TotpPage extends StatefulWidget {
 
 /// State class for [TotpPage].
 ///
+/// The challenge is answered over plain HTTP by [TotpLoginService], which is
+/// why this screen is usable the instant it opens. The hidden WebView that used
+/// to drive the whole flow is now only built if that handshake cannot be
+/// completed — it was the cause of the long spinner on iOS, where WKWebView had
+/// to download and execute Odoo's frontend asset bundles twice with caching
+/// switched off before the code field became available.
+///
 /// Manages:
-/// • Hidden WebView login automation
+/// • Background HTTP handshake that opens the challenge
 /// • TOTP submission and validation
-/// • Session cookie extraction and persistence
-/// • Module installation verification
-/// • Local storage and session cleanup handling
+/// • WebView fallback for servers the HTTP flow cannot drive
+/// • Session persistence and module installation verification
 /// • Navigation after authentication
 class _TotpPageState extends State<TotpPage> {
-  InAppWebViewController? _webController;
   final _totpController = TextEditingController();
+  final _formKey = GlobalKey<FormState>();
+  final _codeFocusNode = FocusNode();
+  final StorageService _storageService = StorageService();
+
   String? _error;
-  bool _loading = true;
   bool _verifying = false;
   bool _isButtonEnabled = false;
-  final _formKey = GlobalKey<FormState>();
-  bool _credentialsInjected = false;
   String? sessionId;
-  final CommonStorageService _commonStorageService = CommonStorageService();
+
+  /// The database signed in to: [TotpPage.database], or, when that is empty
+  /// because the server picks its own, the one the signed-in session reports.
+  late String _database = widget.database;
+
+  /// Drives the challenge over plain HTTP. Held for the life of the screen so
+  /// the handshake and the code submission reuse one connection, and so the
+  /// socket is released on dispose.
+  late final TotpLoginService _service = TotpLoginService(
+    serverUrl: _normalizedServerUrl,
+    database: widget.database,
+  );
+
+  /// Runs from [initState] and never throws: the user is typing a code from
+  /// their authenticator app while it completes, so by the time they submit the
+  /// challenge is almost always already open.
+  late Future<void> _handshake;
+  TotpChallenge? _challenge;
+
+  /// Reason the handshake gave up, shown only if the user submits anyway.
+  String? _handshakeFailure;
+
+  // --- WebView fallback -----------------------------------------------------
+
+  /// Only true once the HTTP handshake has failed. Nothing WebView related is
+  /// created before that, so the fast path costs no browser startup at all.
+  bool _useWebView = false;
+  bool _webViewReady = false;
+
+  /// Blocking overlay, fallback only — the fast path never shows one.
+  bool _loading = false;
+  InAppWebViewController? _webController;
+  bool _credentialsInjected = false;
+  Completer<void>? _webChallengeReady;
+
+  @override
+  void initState() {
+    super.initState();
+    _handshake = _prepareChallenge();
+  }
+
+  /// Opens the two-factor challenge in the background.
+  ///
+  /// Deliberately establishes a brand new session with no cookie jar behind it,
+  /// so a previously enrolled trusted device cannot skip the challenge this
+  /// screen exists to enforce.
+  Future<void> _prepareChallenge() async {
+    try {
+      final challenge = await _service.beginChallenge(
+        username: widget.username.trim(),
+        password: widget.password,
+      );
+      if (!mounted) return;
+      setState(() {
+        _challenge = challenge;
+        _handshakeFailure = null;
+      });
+    } on TotpCredentialsRejected catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _handshakeFailure = e.message;
+        _error = e.message;
+      });
+    } on TotpNotRequired catch (e) {
+      // Two-factor turned out not to be configured for this account, so the
+      // credentials Odoo already accepted are all there is to check.
+      if (!mounted) return;
+      setState(() => _verifying = true);
+      await _completeLogin(e.sessionId);
+      if (mounted) setState(() => _verifying = false);
+    } catch (_) {
+      // Anything else — an unrecognised login page, a proxy that refuses
+      // non-browser clients, a transport failure — hands the flow to the
+      // WebView rather than leaving a 2FA user unable to sign in.
+      await _enableWebViewFallback();
+    }
+  }
+
+  Future<void> _enableWebViewFallback() async {
+    if (!mounted || _useWebView) return;
+    setState(() {
+      _useWebView = true;
+      _loading = true;
+      _webChallengeReady = Completer<void>();
+    });
+
+    try {
+      await CookieManager.instance().deleteCookies(
+        url: WebUri(_normalizedServerUrl),
+      );
+    } catch (_) {
+      // Not fatal: the session is verified against the server further down
+      // (see _completeLogin), so cookies that couldn't be cleared cannot turn
+      // into a false pass on their own.
+    }
+    if (!mounted) return;
+    setState(() => _webViewReady = true);
+  }
 
   /// Builds the TOTP verification screen UI.
   ///
   /// Includes:
   /// • Background styling
-  /// • Hidden WebView for session automation
-  /// • TOTP input form
-  /// • Loading overlay during authentication flow
+  /// • TOTP input form, interactive from the first frame
+  /// • Hidden WebView, only when the HTTP handshake could not be used
+  /// • Loading overlay during the WebView fallback
   /// • Back navigation control
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final busy = _loading || _verifying;
 
     return Scaffold(
       body: Stack(
@@ -91,9 +227,7 @@ class _TotpPageState extends State<TotpPage> {
                     image: const AssetImage('assets/background.png'),
                     fit: BoxFit.cover,
                     colorFilter: ColorFilter.mode(
-                      isDark
-                          ? Colors.black.withOpacity(1)
-                          : Colors.white.withOpacity(1),
+                      isDark ? Colors.black : Colors.white,
                       BlendMode.dstATop,
                     ),
                   ),
@@ -102,98 +236,22 @@ class _TotpPageState extends State<TotpPage> {
             ),
           ),
 
-          Positioned.fill(
-            child: Opacity(
-              opacity: 0.0,
-              child: InAppWebView(
-                initialUrlRequest: URLRequest(
-                  url: WebUri(
-                    '${widget.serverUrl}/web/login?db=${widget.database}',
-                  ),
-                ),
-                initialOptions: InAppWebViewGroupOptions(
-                  crossPlatform: InAppWebViewOptions(
-                    javaScriptEnabled: true,
-                    cacheEnabled: false,
-                    clearCache: true,
-                    userAgent:
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                        "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
-                  ),
-                  android: AndroidInAppWebViewOptions(
-                    useHybridComposition: true,
-                    allowContentAccess: true,
-                    allowFileAccess: true,
-                    mixedContentMode:
-                        AndroidMixedContentMode.MIXED_CONTENT_ALWAYS_ALLOW,
-                    forceDark: AndroidForceDark.FORCE_DARK_AUTO,
-                    disableDefaultErrorPage: true,
-                  ),
-                ),
-                onWebViewCreated: (controller) {
-                  _webController = controller;
-                },
-                onReceivedServerTrustAuthRequest:
-                    (controller, challenge) async {
-                      return ServerTrustAuthResponse(
-                        action: ServerTrustAuthResponseAction.PROCEED,
-                      );
-                    },
-
-                shouldOverrideUrlLoading: (controller, navigationAction) async {
-                  return NavigationActionPolicy.ALLOW;
-                },
-
-                onLoadError: (controller, url, code, message) {},
-
-                onReceivedError: (controller, request, errorResponse) {},
-                onLoadStop: (controller, url) async {
-                  final urlStr = url?.toString() ?? '';
-
-                  if (urlStr.contains('/web/database/selector') ||
-                      urlStr.contains('/web/database/manager')) {
-                    await _handleDatabaseSelector();
-                    return;
-                  }
-
-                  if (urlStr.contains('/web/login') && !_credentialsInjected) {
-                    await Future.delayed(const Duration(milliseconds: 800));
-                    await _injectCredentials();
-                    return;
-                  }
-
-                  if (urlStr.contains('/web/login/totp') ||
-                      urlStr.contains('totp_token')) {
-                    if (mounted) {
-                      setState(() {
-                        _loading = false;
-                      });
-                    }
-                    await Future.delayed(const Duration(milliseconds: 600));
-                    await _focusTotpField();
-                    return;
-                  }
-
-                  if ((urlStr.contains('/web') ||
-                          urlStr.contains('/odoo/discuss') ||
-                          urlStr.contains('/odoo') ||
-                          urlStr.contains('/odoo/apps') ||
-                          urlStr.contains('/website')) &&
-                      !urlStr.contains('/login') &&
-                      !urlStr.contains('/totp')) {
-                    await _extractAndSaveSession();
-                  }
-                },
+          if (_webViewReady)
+            Positioned.fill(
+              // A transparent WebView sitting over the form must never take a
+              // tap or pull up its own keyboard on top of the code field.
+              child: IgnorePointer(
+                child: Opacity(opacity: 0.0, child: _buildHiddenWebView()),
               ),
             ),
-          ),
+
           Positioned(
             top: 0,
             left: 0,
             child: SafeArea(
               bottom: false,
               child: IgnorePointer(
-                ignoring: _loading,
+                ignoring: busy,
                 child: Material(
                   color: Colors.transparent,
                   child: InkWell(
@@ -204,8 +262,8 @@ class _TotpPageState extends State<TotpPage> {
                       width: 64,
                       alignment: Alignment.center,
                       child: Icon(
-                        HugeIcons.strokeRoundedArrowLeft01,
-                        color: _loading ? Colors.white54 : Colors.white,
+                        Icons.arrow_back_ios,
+                        color: busy ? Colors.white54 : Colors.white,
                         size: 24,
                       ),
                     ),
@@ -242,127 +300,219 @@ class _TotpPageState extends State<TotpPage> {
     );
   }
 
-  /// Shows dialog when required backend modules are missing.
+  /// Hidden browser used only by the fallback path.
   ///
-  /// Informs user that Manufacturing module is not installed
-  /// and provides navigation back to login screen.
-  void showModuleMissingDialog(BuildContext context) {
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => AlertDialog(
-        backgroundColor: Colors.white,
-        surfaceTintColor: Colors.white,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-        titlePadding: const EdgeInsets.fromLTRB(24, 32, 24, 0),
-        contentPadding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
-        actionsPadding: const EdgeInsets.fromLTRB(24, 0, 24, 32),
-        title: Row(
-          children: [
-            const HugeIcon(
-              icon: HugeIcons.strokeRoundedAlertCircle,
-              color: AppStyle.primaryColor,
-              size: 24,
-            ),
-            const SizedBox(width: 12),
-            Text(
-              'Module Missing',
-              style: GoogleFonts.manrope(
-                fontWeight: FontWeight.bold,
-                fontSize: 20,
-                color: Colors.black,
-              ),
-            ),
-          ],
-        ),
-        content: Text(
-          'The required "Manufacturing" module is not installed. Please contact your administrator to enable it.',
-          style: GoogleFonts.manrope(
-            fontSize: 15,
-            color: Colors.black87,
-            height: 1.5,
-          ),
-        ),
-        actions: [
-          SizedBox(
-            width: double.infinity,
-            child: ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppStyle.primaryColor,
-                foregroundColor: Colors.white,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(14),
-                ),
-                padding: const EdgeInsets.symmetric(vertical: 14),
-                elevation: 0,
-              ),
-              onPressed: () {
-                Navigator.of(context).pop();
-              },
-              child: Text(
-                'Back to Login',
-                style: GoogleFonts.manrope(
-                  fontWeight: FontWeight.bold,
-                  fontSize: 15,
-                ),
-              ),
-            ),
-          ),
-        ],
+  /// It replays the login form the way the whole screen used to: load
+  /// `/web/login`, fill in the credentials, and wait for Odoo to serve the
+  /// challenge page.
+  Widget _buildHiddenWebView() {
+    return InAppWebView(
+      initialUrlRequest: URLRequest(
+        url: WebUri('$_normalizedServerUrl/web/login?db=${widget.database}'),
       ),
+      initialSettings: InAppWebViewSettings(
+        javaScriptEnabled: true,
+        cacheEnabled: false,
+        clearCache: true,
+        userAgent:
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+        useHybridComposition: true,
+        // The page only ever loads from the server: no local files, and no
+        // plain-HTTP parts inside an https page.
+        allowContentAccess: false,
+        allowFileAccess: false,
+        mixedContentMode: MixedContentMode.MIXED_CONTENT_NEVER_ALLOW,
+        forceDark: ForceDark.AUTO,
+        disableDefaultErrorPage: true,
+      ),
+      onWebViewCreated: (controller) {
+        _webController = controller;
+      },
+      onReceivedServerTrustAuthRequest: (controller, challenge) async {
+        return ServerTrustAuthResponse(
+          action: await _mayProceed(challenge.protectionSpace)
+              ? ServerTrustAuthResponseAction.PROCEED
+              : ServerTrustAuthResponseAction.CANCEL,
+        );
+      },
+      shouldOverrideUrlLoading: (controller, navigationAction) async {
+        return NavigationActionPolicy.ALLOW;
+      },
+      onReceivedError: (controller, request, errorResponse) {},
+      onLoadStop: (controller, url) async {
+        final path = url?.path ?? '';
+        final query = url?.queryParameters ?? const {};
+
+        if (path.startsWith('/web/database/selector') ||
+            path.startsWith('/web/database/manager')) {
+          await _handleDatabaseSelector();
+          return;
+        }
+
+        if (path.startsWith('/web/login') && !_credentialsInjected) {
+          await Future.delayed(const Duration(milliseconds: 800));
+          await _injectCredentials();
+          return;
+        }
+
+        if (path.startsWith('/web/login/totp') ||
+            query.containsKey('totp_token')) {
+          if (mounted) setState(() => _loading = false);
+          if (_webChallengeReady?.isCompleted == false) {
+            _webChallengeReady!.complete();
+          }
+          // The code field the user types into is the Flutter one; focusing
+          // the hidden page's input here would fight it for the keyboard.
+          if (mounted) _codeFocusNode.requestFocus();
+        }
+      },
     );
   }
 
-  /// Validates and submits TOTP code through injected WebView JavaScript.
+  /// Whether the hidden page may load from [server].
   ///
-  /// Handles:
-  /// • TOTP format validation
-  /// • Form submission via DOM scripting
-  /// • Login success detection via DOM and cookies
-  /// • Session persistence and local storage updates
-  /// • Module installation verification
-  /// • Navigation to dashboard or login fallback
+  /// iOS asks about every certificate, with no error (or `UNSPECIFIED`) for a
+  /// valid one; Android asks only about refused ones, always with an error. A
+  /// certificate the system accepts is fine; any other must have been approved
+  /// by the user for this server ([ServerTrust]), who is asked if it was not.
+  Future<bool> _mayProceed(URLProtectionSpace server) async {
+    final error = server.sslError;
+    if (error == null || error.code == SslErrorType.UNSPECIFIED) return true;
+    final der = server.sslCertificate?.x509Certificate?.encoded;
+    if (der == null) return false;
+    final port = server.port ?? 443;
+    return ServerTrust.isApproved(der, server.host, port) ||
+        await ServerTrust.ask(host: server.host, port: port, der: der);
+  }
+
+  /// Leaves an add-account flow whose account was refused: pops this code
+  /// screen and the two beneath it (credentials, server address), back to the
+  /// Configuration screen the flow was started from.
+  void _returnToConfiguration() {
+    if (!mounted) return;
+    popFlowScreens(context, 3);
+  }
+
+  /// Validates and submits the entered code.
+  ///
+  /// Waits on the background handshake — normally long finished — and then
+  /// answers the challenge over HTTP, or through the hidden WebView when the
+  /// fallback is in play.
   Future<void> _submitTotp() async {
-    if (_verifying || _webController == null) return;
+    if (_verifying) return;
+
+    final totp = _totpController.text.trim();
+    if (!RegExp(r'^\d{6}$').hasMatch(totp)) {
+      setState(() => _error = 'Please enter a valid 6-digit code');
+      return;
+    }
 
     setState(() {
       _verifying = true;
       _error = null;
     });
 
-    final totp = _totpController.text.trim();
-    if (totp.length != 6 || !RegExp(r'^\d{6}$').hasMatch(totp)) {
-      setState(() {
-        _error = 'Please enter a valid 6-digit code';
-        _verifying = false;
-      });
+    try {
+      await _handshake;
+      if (!mounted) return;
+
+      if (_challenge != null) {
+        await _submitOverHttp(totp);
+      } else if (_useWebView) {
+        await _submitOverWebView(totp);
+      } else if (mounted) {
+        setState(
+          () => _error =
+              _handshakeFailure ??
+              'Could not start verification. Please go back and try again.',
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() => _error = 'Authentication failed. Please try again.');
+      }
+    } finally {
+      if (mounted) setState(() => _verifying = false);
+    }
+  }
+
+  /// Fast path: two small form posts, no browser involved.
+  Future<void> _submitOverHttp(String totp) async {
+    try {
+      final session = await _service.submitCode(
+        challenge: _challenge!,
+        code: totp,
+      );
+      await _completeLogin(session);
+    } on TotpCodeRejected catch (e) {
+      if (mounted) setState(() => _error = e.message);
+    } catch (_) {
+      // The challenge may have expired along with its CSRF token, so it is
+      // reopened in the background and the user simply enters the next code.
+      _challenge = null;
+      _handshake = _prepareChallenge();
+      if (mounted) {
+        setState(
+          () => _error =
+              'Verification could not be completed. Please enter a new code.',
+        );
+      }
+    }
+  }
+
+  /// Fallback path: submits the code through the hidden login page.
+  ///
+  /// Handles:
+  /// • Form submission via DOM scripting
+  /// • Login success detection via DOM and cookies
+  /// • Handing the resulting session to [_completeLogin]
+  Future<void> _submitOverWebView(String totp) async {
+    final ready = _webChallengeReady;
+    if (ready != null && !ready.isCompleted) {
+      try {
+        await ready.future.timeout(const Duration(seconds: 45));
+      } on TimeoutException {
+        if (mounted) {
+          setState(
+            () => _error = 'The server took too long to respond. Try again.',
+          );
+        }
+        return;
+      }
+    }
+
+    final controller = _webController;
+    if (controller == null) {
+      if (mounted) setState(() => _error = 'Login failed. Please try again.');
       return;
     }
 
-    try {
-      await _webController!.evaluateJavascript(
-        source:
-            """
+    await controller.evaluateJavascript(
+      source:
+          """
   (function() {
     let input = document.querySelector(
       'input[name="totp_token"], input[autocomplete="one-time-code"], input[type="text"][maxlength="6"], input[type="number"][maxlength="6"]'
     );
     if (!input) return "totp_input_not_found";
-    
+
     // Set value and dispatch full input events
     input.focus();
     input.value = '$totp';
     ['input', 'change', 'keydown', 'keyup', 'keypress'].forEach(eventType => {
       input.dispatchEvent(new KeyboardEvent(eventType, {key: 'Enter', bubbles: true, cancelable: true}));
     });
-    
-    // Handle trust device if present
+
+    // "Remember this device" is never enrolled on the user's behalf: letting
+    // Odoo skip the challenge on a future login would mean a session no code
+    // was ever checked against.
     const trustCheckbox = document.querySelector('input[name="trust_device"], input[type="checkbox"], [name="trust"]');
-    if (trustCheckbox && !trustCheckbox.checked) {
-      trustCheckbox.checked = true;
+    if (trustCheckbox && trustCheckbox.checked) {
+      trustCheckbox.checked = false;
       trustCheckbox.dispatchEvent(new Event('change', {bubbles: true}));
     }
-    
+
     // Submit form
     const form = input.closest('form') || document.querySelector('form[action*="/web/login"]');
     if (form) {
@@ -377,13 +527,13 @@ class _TotpPageState extends State<TotpPage> {
     return "form_not_found";
   })();
   """,
-      );
+    );
 
-      await Future.delayed(const Duration(seconds: 2));
+    await Future.delayed(const Duration(seconds: 2));
 
-      for (int i = 0; i < 20; i++) {
-        final isLoggedIn = await _webController!.evaluateJavascript(
-          source: """
+    for (int i = 0; i < 20; i++) {
+      final isLoggedIn = await controller.evaluateJavascript(
+        source: """
     (function() {
       const userMenu = document.querySelector('.o_user_menu, .oe_topbar_avatar, .o_apps_switcher, [data-menu="account"]');
       const webClient = document.querySelector('.o_web_client, .o_action_manager');
@@ -393,138 +543,175 @@ class _TotpPageState extends State<TotpPage> {
       return false;
     })();
     """,
-        );
-        if (isLoggedIn == 'error') {
+      );
+      if (isLoggedIn == 'error') {
+        if (mounted) {
           setState(
             () => _error = "Invalid code or login failed. Please try again.",
           );
-          return;
         }
-        await Future.delayed(const Duration(milliseconds: 500));
-      }
-
-      await Future.delayed(const Duration(seconds: 4));
-
-      final currentUrl = await _webController!.getUrl();
-      final urlStr = currentUrl?.toString() ?? '';
-
-      final cookies = await CookieManager.instance().getCookies(
-        url: currentUrl!,
-      );
-
-      final sessionCookie = cookies.firstWhere(
-        (c) => c.name == 'session_id',
-        orElse: () => Cookie(name: '', value: ''),
-      );
-
-      if (sessionCookie.value.isEmpty) {
-        setState(() => _error = "Login failed or invalid TOTP.");
         return;
       }
-
-      final domSuccess = await _webController!.evaluateJavascript(
-        source: """
-      (function() {
-        const hasUserMenu = !!document.querySelector('.o_user_menu, .oe_topbar_avatar');
-        const hasWebClient = !!document.querySelector('.o_web_client');
-        return hasUserMenu || hasWebClient;
-      })();
-    """,
-      );
-
-      if (domSuccess == true ||
-          currentUrl.toString().contains('/web?') ||
-          currentUrl.toString().contains('/odoo/discuss?') ||
-          currentUrl.toString().contains('/odoo') ||
-          currentUrl.toString().contains('/odoo/apps?')) {
-        await _saveSessionData();
-      }
-
-      final isSuccess =
-          sessionCookie.value.isNotEmpty &&
-          sessionCookie.value.length > 20 &&
-          ((urlStr.contains('/web') ||
-                  (urlStr.contains('/odoo/discuss')) ||
-                  (urlStr.contains('/odoo')) ||
-                  (urlStr.contains('/odoo/apps'))) &&
-              !urlStr.contains('/login') &&
-              !urlStr.contains('/totp'));
-
-      if (!isSuccess) {
-        setState(() {
-          _error = 'Invalid code or login failed. Please try again.';
-        });
-        return;
-      }
-
-      if (mounted) {
-        final checker = AppInstallCheck();
-        final isInstalled = await checker.checkRequiredModules();
-
-        if (!isInstalled) {
-          final prefs = await SharedPreferences.getInstance();
-          List<String> urlHistory = prefs.getStringList('urlHistory') ?? [];
-          bool isGetStarted = prefs.getBool('hasSeenGetStarted') ?? false;
-
-          await prefs.clear();
-
-          await prefs.setStringList('urlHistory', urlHistory);
-          await prefs.setBool('hasSeenGetStarted', isGetStarted);
-          await StorageService().clearAccounts();
-          await CompanySessionManager.clearSessionCache();
-          await SecureStorageService().deleteAllPasswords();
-          await stopBackgroundService();
-
-          final productBox = Hive.isBoxOpen('products')
-              ? Hive.box<HiveProduct>('products')
-              : await Hive.openBox<HiveProduct>('products');
-          final bomBox = Hive.isBoxOpen('bom')
-              ? Hive.box<HiveBom>('bom')
-              : await Hive.openBox<HiveBom>('bom');
-          final userBox = Hive.isBoxOpen('users')
-              ? Hive.box<HiveUserModel>('users')
-              : await Hive.openBox<HiveUserModel>('users');
-          final workCenterBox = Hive.isBoxOpen('workCenters')
-              ? Hive.box<HiveWorkCenter>('workCenters')
-              : await Hive.openBox<HiveWorkCenter>('workCenters');
-
-          await productBox.clear();
-          await bomBox.clear();
-          await userBox.clear();
-          await workCenterBox.clear();
-
-          Navigator.pushNamedAndRemoveUntil(
-            context,
-            '/login',
-            (route) => false,
-          );
-          if (mounted) {
-            showModuleMissingDialog(context);
-          }
-          return;
-        } else {
-          final motion = Provider.of<MotionProvider>(context, listen: false);
-          AppBootstrapper.reloadAppBlocs(context);
-          Navigator.pushReplacement(
-            context,
-            PageRouteBuilder(
-              pageBuilder: (_, __, ___) => const DashboardMoPage(),
-              transitionDuration: motion.reduceMotion
-                  ? Duration.zero
-                  : const Duration(milliseconds: 300),
-              transitionsBuilder: (_, a, __, c) =>
-                  FadeTransition(opacity: a, child: c),
-            ),
-          );
-        }
-      }
-    } catch (e) {
-      setState(() {
-        _error = 'Authentication failed. Please try again.';
-      });
-    } finally {
-      if (mounted) setState(() => _verifying = false);
+      // The loop used to run all twenty rounds even once the dashboard was
+      // up, so an accepted code still sat on the spinner for ten seconds.
+      if (isLoggedIn == true) break;
+      await Future.delayed(const Duration(milliseconds: 500));
     }
+
+    // The session cookie arrives with the response that rendered the page
+    // detected above, so this only lets that page settle.
+    await Future.delayed(const Duration(seconds: 1));
+
+    final currentUrl = await controller.getUrl();
+    if (currentUrl == null) {
+      if (mounted) setState(() => _error = "Login failed or invalid TOTP.");
+      return;
+    }
+    final urlStr = currentUrl.toString();
+    final path = currentUrl.path;
+
+    final cookies = await CookieManager.instance().getCookies(url: currentUrl);
+    final sessionCookie = cookies.firstWhere(
+      (c) => c.name == 'session_id',
+      orElse: () => Cookie(name: '', value: ''),
+    );
+
+    final isSuccess =
+        sessionCookie.value.length > 20 &&
+        (urlStr.contains('/web') || path.startsWith('/odoo')) &&
+        !urlStr.contains('/login') &&
+        !urlStr.contains('/totp');
+
+    if (!isSuccess) {
+      if (mounted) {
+        setState(
+          () => _error = 'Invalid code or login failed. Please try again.',
+        );
+      }
+      return;
+    }
+
+    await _completeLogin(sessionCookie.value);
+  }
+
+  /// Persists the authenticated session, verifies the backend modules, and
+  /// moves on to the dashboard.
+  Future<void> _completeLogin(String session) async {
+    sessionId = session;
+
+    final saved = await _saveSessionData(session);
+    if (!saved || !mounted) return;
+
+    final isInstalled = await AppInstallCheck().checkRequiredModules();
+    if (!mounted) return;
+
+    if (!isInstalled) {
+      final previous = widget.previousAccount;
+      if (widget.isAddingAccount && previous != null) {
+        // Added from Configuration: this account has already replaced the
+        // stored session, so forget it and sign the account the user was using
+        // back in. Wiping local state and sending them to the login screen
+        // (what a fresh sign-in does) would also have logged out every other
+        // saved account.
+        await previous.restore(
+          addedUrl: _normalizedServerUrl,
+          addedDatabase: _database,
+        );
+        if (!mounted) return;
+        await showModuleMissingDialog(
+          context,
+          actionLabel: 'Back to Configuration',
+          onClose: _returnToConfiguration,
+        );
+        return;
+      }
+
+      await _wipeLocalState();
+      if (!mounted) return;
+      Navigator.pushNamedAndRemoveUntil(context, '/login', (route) => false);
+      if (mounted) showModuleMissingDialog(context);
+      return;
+    }
+
+    final motion = Provider.of<MotionProvider>(context, listen: false);
+    // Awaited so the dashboard opens with the company selector already
+    // filled instead of showing "No companies".
+    await AppBootstrapper.reloadAppBlocs(context);
+    if (!mounted) return;
+    final dashboard = PageRouteBuilder<void>(
+      pageBuilder: (_, __, ___) => const DashboardMoPage(),
+      transitionDuration: motion.reduceMotion
+          ? Duration.zero
+          : const Duration(milliseconds: 300),
+      transitionsBuilder: (_, a, __, c) => FadeTransition(opacity: a, child: c),
+    );
+    if (widget.isAddingAccount) {
+      // Same as the password path of Add Account: the whole flow is done, and
+      // the Configuration screen beneath it belongs to the previous account, so
+      // none of it may stay underneath the new dashboard.
+      Navigator.pushAndRemoveUntil(context, dashboard, (route) => false);
+    } else {
+      Navigator.pushReplacement(context, dashboard);
+    }
+  }
+
+  /// Clears everything tied to the signed-in account, keeping only the two
+  /// preferences that describe the app rather than the user.
+  Future<void> _wipeLocalState() async {
+    final prefs = await SharedPreferences.getInstance();
+    final urlHistory = prefs.getStringList('urlHistory') ?? [];
+    final isGetStarted = prefs.getBool('hasSeenGetStarted') ?? false;
+
+    await OdooServerDatabase.clearPreferencesKeepingDatabases(prefs);
+    await prefs.setStringList('urlHistory', urlHistory);
+    await prefs.setBool('hasSeenGetStarted', isGetStarted);
+
+    await StorageService().clearAccounts();
+    await CompanySessionManager.clearSessionCache();
+    await SecureStorageService().deleteAllPasswords();
+    await stopBackgroundService();
+
+    final productBox = Hive.isBoxOpen('products')
+        ? Hive.box<HiveProduct>('products')
+        : await Hive.openBox<HiveProduct>('products');
+    final bomBox = Hive.isBoxOpen('bom')
+        ? Hive.box<HiveBom>('bom')
+        : await Hive.openBox<HiveBom>('bom');
+    final userBox = Hive.isBoxOpen('users')
+        ? Hive.box<HiveUserModel>('users')
+        : await Hive.openBox<HiveUserModel>('users');
+    final workCenterBox = Hive.isBoxOpen('workCenters')
+        ? Hive.box<HiveWorkCenter>('workCenters')
+        : await Hive.openBox<HiveWorkCenter>('workCenters');
+
+    await productBox.clear();
+    await bomBox.clear();
+    await userBox.clear();
+    await workCenterBox.clear();
+  }
+
+  /// Server URL in the canonical `protocol + host` form used everywhere an
+  /// account's identity is stored or compared (`storage_service.dart`'s
+  /// `saveAccount`/`getAccounts`, `configuration.dart`'s active-account
+  /// filter). Without this, this screen persisted `widget.serverUrl` exactly
+  /// as typed — no `https://` prefix, since that lives in `widget.protocol`
+  /// — while the non-2FA login path always saved a protocol-prefixed URL for
+  /// the very same server. That mismatch made the two logins look like two
+  /// different accounts: duplicated entries, and the active account failing
+  /// to be recognised as already signed in.
+  String get _normalizedServerUrl {
+    String finalProtocol = widget.protocol;
+    String finalUrl = widget.serverUrl.trim();
+
+    if (finalUrl.startsWith('https://')) {
+      finalProtocol = 'https://';
+      finalUrl = finalUrl.replaceFirst('https://', '');
+    } else if (finalUrl.startsWith('http://')) {
+      finalProtocol = 'http://';
+      finalUrl = finalUrl.replaceFirst('http://', '');
+    }
+
+    return '$finalProtocol$finalUrl';
   }
 
   /// Stops running background service if active.
@@ -537,7 +724,7 @@ class _TotpPageState extends State<TotpPage> {
     if (isRunning) {
       service.invoke('stopService');
       await Future.delayed(const Duration(seconds: 1));
-    } else {}
+    }
   }
 
   /// Saves server login history to SharedPreferences.
@@ -588,84 +775,167 @@ class _TotpPageState extends State<TotpPage> {
   /// • Server and database details
   /// • Login timestamp
   /// • Account cache for multi-account support
-  Future<void> _saveSessionData() async {
+  ///
+  /// Returns `true` only when the session was accepted by the server and
+  /// persisted; on failure the reason is already in [_error].
+  Future<bool> _saveSessionData(String session) async {
     try {
-      final cookies = await CookieManager.instance().getCookies(
-        url: WebUri(widget.serverUrl),
-      );
+      final normalizedUrl = _normalizedServerUrl;
 
-      final sessionCookie = cookies.firstWhere(
-        (cookie) => cookie.name == 'session_id',
-        orElse: () => Cookie(name: '', value: ''),
-      );
-
-      if (sessionCookie.value.isNotEmpty) {
-        sessionId = sessionCookie.value;
-        final success = await CompanySessionManager.loginAndSaveSession(
-          serverUrl: widget.serverUrl,
-          database: widget.database,
-          userLogin: widget.username.trim(),
-          password: widget.password.trim(),
-          session_Id: sessionId,
-        );
-        await _saveUrlHistory(
-          protocol: widget.protocol,
-          url: widget.serverUrl,
-          database: widget.database,
-          username: widget.password.trim(),
-        );
-        if (!success) {
-          return;
+      // Empty when the server picks its own database (its list is hidden):
+      // the signed-in session tells which one it is.
+      if (_database.isEmpty) {
+        final sessionDb = (await AuthService().getSessionInfo(
+          normalizedUrl,
+          session,
+        ))['db'];
+        if (sessionDb is! String || sessionDb.isEmpty) {
+          throw Exception('The server did not report its database.');
         }
-        final session = await CompanySessionManager.getCurrentSession();
-        await _commonStorageService.saveAccount({
-          'userName': session?.userName,
-          'userLogin': session?.userLogin,
-          'userId': session?.userId,
-          'sessionId': session?.sessionId,
-          'serverVersion': session?.serverVersion,
-          'userLang': session?.userLang,
-          'partnerId': session?.partnerId,
-          'userTimezone': session?.userTimezone,
-          'companyId': session?.companyId,
-          'companyName': session?.companyName,
-          'isSystem': session?.isSystem,
-          'url': widget.serverUrl,
-          'database': widget.database,
-          'image': '',
-        });
-
-        final prefs = await SharedPreferences.getInstance();
-
-        await prefs.remove('logoutAction');
-
-        await prefs.setString('sessionId', sessionId!);
-        await prefs.setString('username', widget.username);
-        await prefs.setString('url', widget.serverUrl);
-        await prefs.setString('database', widget.database);
-        await prefs.setBool('logoutAction', false);
-        await prefs.setBool('isLoggedIn', true);
-        await prefs.setString('lastUsername', widget.username.trim());
-
-        await prefs.setInt(
-          'loginTimestamp',
-          DateTime.now().millisecondsSinceEpoch,
-        );
-      } else {
-        setState(() {
-          _error = 'Invalid code or login failed. Please try again.';
-        });
-        return;
+        _database = sessionDb;
       }
-    } catch (e) {
-      setState(() {
-        _error = 'Invalid code or login failed. Please try again.';
+
+      final success = await CompanySessionManager.loginAndSaveSession(
+        serverUrl: normalizedUrl,
+        database: _database,
+        userLogin: widget.username.trim(),
+        password: widget.password.trim(),
+        existingSessionId: session,
+      );
+
+      if (!success) {
+        if (mounted) {
+          setState(
+            () => _error = 'Invalid code or login failed. Please try again.',
+          );
+        }
+        return false;
+      }
+
+      // The history entry is what prefills the login screen next time, so it
+      // has to be the login — it used to be handed the password, which both
+      // broke the prefill and left the credential sitting in plain
+      // SharedPreferences.
+      await _saveUrlHistory(
+        protocol: widget.protocol,
+        url: normalizedUrl,
+        database: _database,
+        username: widget.username.trim(),
+      );
+
+      final current = await CompanySessionManager.getCurrentSession();
+      await _storageService.saveAccount({
+        'userName': current?.userName,
+        'userLogin': current?.userLogin,
+        'userId': current?.userId,
+        'sessionId': current?.sessionId,
+        'serverVersion': current?.serverVersion,
+        'userLang': current?.userLang,
+        'partnerId': current?.partnerId,
+        'userTimezone': current?.userTimezone,
+        'companyId': current?.companyId,
+        'companyName': current?.companyName,
+        'isSystem': current?.isSystem,
+        'version': current?.version,
+        'allowedCompanyIds': current?.allowedCompanyIds,
+        'url': normalizedUrl,
+        'database': _database,
+        'image': '',
       });
-      return;
+
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove('logoutAction');
+      await SessionStore.saveCurrent(session);
+      await prefs.setString('username', widget.username);
+      await prefs.setString('url', normalizedUrl);
+      await prefs.setString('database', _database);
+      await prefs.setBool('logoutAction', false);
+      await prefs.setBool('isLoggedIn', true);
+      await prefs.setString('lastUsername', widget.username.trim());
+      await prefs.setInt(
+        'loginTimestamp',
+        DateTime.now().millisecondsSinceEpoch,
+      );
+
+      return true;
+    } catch (e) {
+      // Nothing was persisted — authentication throws before the session is
+      // saved — so there is nothing to undo: the screen just closes and the one
+      // that opened it decides what to show. Matched on the type, ahead of the
+      // text checks below.
+      if (e is DatabaseExpiredException) {
+        if (mounted) Navigator.of(context).pop(TotpRejection.databaseExpired);
+        return false;
+      }
+
+      // Authentication throws before the session is saved, so for an account
+      // being added the previous one is still the stored session: there is
+      // nothing to restore, only the way back to Configuration to offer.
+      if (e.toString().toLowerCase().contains('module not installed')) {
+        if (widget.isAddingAccount) {
+          if (mounted) {
+            await showModuleMissingDialog(
+              context,
+              actionLabel: 'Back to Configuration',
+              onClose: _returnToConfiguration,
+            );
+          }
+          return false;
+        }
+
+        await _wipeLocalState();
+        if (mounted) {
+          Navigator.pushNamedAndRemoveUntil(
+            context,
+            '/login',
+            (route) => false,
+          );
+          if (mounted) showModuleMissingDialog(context);
+        }
+        return false;
+      }
+
+      // Nothing was persisted — authentication throws before the session is
+      // saved — so a fresh sign-in is simply sent back to the login screen with
+      // a blocking dialog explaining why, and an added account back to
+      // Configuration.
+      if (isAccessDeniedError(e)) {
+        if (mounted) {
+          if (widget.isAddingAccount) {
+            await showAccessDeniedDialog(
+              context,
+              isPortalUser: isPortalUserAccessError(e),
+              actionLabel: 'Back to Configuration',
+              onClose: _returnToConfiguration,
+            );
+            return false;
+          }
+
+          await showAccessDeniedDialog(
+            context,
+            isPortalUser: isPortalUserAccessError(e),
+          );
+          if (mounted) {
+            Navigator.pushNamedAndRemoveUntil(
+              context,
+              '/login',
+              (route) => false,
+            );
+          }
+        }
+        return false;
+      }
+
+      if (mounted) {
+        setState(
+          () => _error = 'Invalid code or login failed. Please try again.',
+        );
+      }
+      return false;
     }
   }
 
-  /// Injects login credentials into WebView login form using JavaScript.
+  /// Injects login credentials into the fallback WebView's login form.
   ///
   /// Automatically fills:
   /// • Username
@@ -711,22 +981,7 @@ class _TotpPageState extends State<TotpPage> {
     }
   }
 
-  /// Focuses and selects TOTP input field inside WebView.
-  ///
-  /// Improves user experience by ensuring TOTP input is ready.
-  Future<void> _focusTotpField() async {
-    await _webController?.evaluateJavascript(
-      source: """
-      const input = document.querySelector('input[name="totp_token"], input[autocomplete="one-time-code"]');
-      if (input) {
-        input.focus();
-        input.select();
-      }
-    """,
-    );
-  }
-
-  /// Handles database selection page inside WebView.
+  /// Handles database selection page inside the fallback WebView.
   ///
   /// Selects provided database and submits form automatically.
   Future<void> _handleDatabaseSelector() async {
@@ -741,25 +996,6 @@ class _TotpPageState extends State<TotpPage> {
       }
     """,
     );
-  }
-
-  /// Extracts session cookie from WebView after successful login.
-  ///
-  /// Validates session existence and updates error state if missing.
-  Future<void> _extractAndSaveSession() async {
-    final currentUrl = await _webController?.getUrl();
-    if (currentUrl == null) return;
-
-    final cookies = await CookieManager.instance().getCookies(url: currentUrl);
-    final sessionCookie = cookies.firstWhere(
-      (c) => c.name == 'session_id',
-      orElse: () => Cookie(name: 'session_id', value: ''),
-    );
-
-    if (sessionCookie.value.isEmpty) {
-      setState(() => _error = "Login failed. Please try again.");
-      return;
-    }
   }
 
   /// Builds TOTP screen header.
@@ -819,6 +1055,8 @@ class _TotpPageState extends State<TotpPage> {
   /// • Error message display
   /// • Button loading state during verification
   Widget _buildForm() {
+    final inputEnabled = !_loading && !_verifying;
+
     return Form(
       key: _formKey,
       child: Column(
@@ -826,13 +1064,24 @@ class _TotpPageState extends State<TotpPage> {
         children: [
           TextFormField(
             controller: _totpController,
+            focusNode: _codeFocusNode,
+            // The field is live from the first frame now that nothing has to
+            // load before the code can be entered.
+            autofocus: true,
             keyboardType: TextInputType.number,
-            enabled: !_loading || !_verifying,
+            textInputAction: TextInputAction.done,
+            autofillHints: const [AutofillHints.oneTimeCode],
+            maxLength: 6,
+            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+            enabled: inputEnabled,
             validator: (value) {
               if (value == null || value.trim().isEmpty) {
                 return 'TOTP is required';
               }
               return null;
+            },
+            onFieldSubmitted: (_) {
+              if (_isButtonEnabled && !_verifying) _submitTotp();
             },
             onChanged: (value) {
               setState(() {
@@ -848,15 +1097,16 @@ class _TotpPageState extends State<TotpPage> {
               color: Colors.black,
             ),
             decoration: InputDecoration(
+              counterText: '',
               hintText: 'Enter TOTP Code',
               hintStyle: GoogleFonts.manrope(
                 fontSize: 14,
                 fontWeight: FontWeight.w400,
-                color: Colors.black.withOpacity(.4),
+                color: Colors.black.withValues(alpha: .4),
               ),
               prefixIcon: const Icon(HugeIcons.strokeRoundedSmsCode, size: 20),
-              prefixIconColor: MaterialStateColor.resolveWith(
-                (states) => states.contains(MaterialState.disabled)
+              prefixIconColor: WidgetStateColor.resolveWith(
+                (states) => states.contains(WidgetState.disabled)
                     ? Colors.black26
                     : Colors.black54,
               ),
@@ -965,7 +1215,9 @@ class _TotpPageState extends State<TotpPage> {
   /// Prevents memory leaks by disposing active controllers.
   @override
   void dispose() {
+    _service.close();
     _webController?.dispose();
+    _codeFocusNode.dispose();
     _totpController.dispose();
     super.dispose();
   }

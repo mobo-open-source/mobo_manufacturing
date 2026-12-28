@@ -1,10 +1,21 @@
 import 'dart:convert';
 
-import 'package:local_auth/local_auth.dart';
 import 'package:odoo_rpc/odoo_rpc.dart';
-import '../../core/security/self_signed.dart';
+import '../../core/network/odoo_user_agent_client.dart';
+import '../../core/security/biometric_service.dart';
+import '../../core/network/io_client.dart';
+import '../../shared/utils/access_errors.dart';
+import '../../shared/utils/database_expiry.dart';
 import '../models/auth_model.dart';
 import '../models/session_model.dart';
+
+/// Marker thrown when the password alone cannot open a session because the
+/// account has a second factor; the login flow matches on it ("two factor").
+const String kTwoFactorRequiredError = 'Two factor authentication required';
+
+/// Returns true when [error] is the [kTwoFactorRequiredError] marker.
+bool isTwoFactorRequiredError(Object error) =>
+    error.toString().toLowerCase().contains('two factor');
 
 /// Handles authentication and session management operations.
 ///
@@ -18,44 +29,19 @@ import '../models/session_model.dart';
 /// Used by controllers and session managers to establish and validate
 /// authenticated user sessions.
 class AuthService {
-  /// Local device biometric authentication handler.
-  ///
-  /// Supports fingerprint, face ID, or device credentials
-  /// depending on platform capabilities.
-  final LocalAuthentication _auth = LocalAuthentication();
+  /// Device biometrics (fingerprint / face) behind App Lock.
+  final BiometricService _biometrics = BiometricService();
 
-  /// Performs biometric authentication using device-supported methods.
-  ///
-  /// Uses sticky authentication to maintain authentication state
-  /// while the app is in the foreground.
+  /// Asks for the device biometrics to open the app.
   ///
   /// Returns:
   /// • AuthenticationResult.success → Authentication passed
-  /// • AuthenticationResult.failure → Authentication rejected
-  /// • AuthenticationResult.unavailable → Biometrics not supported
+  /// • AuthenticationResult.failure → Authentication rejected or cancelled
+  /// • AuthenticationResult.unavailable → The device has no lock left; App
+  ///   Lock has been switched off
   /// • AuthenticationResult.error → Unexpected authentication error
-  Future<AuthenticationResult> authenticateWithBiometrics() async {
-    try {
-      bool canCheck = await _auth.canCheckBiometrics;
-      if (canCheck) {
-        final success = await _auth.authenticate(
-          localizedReason: 'Authenticate to access the app',
-          options: const AuthenticationOptions(
-            stickyAuth: true,
-            biometricOnly: true,
-          ),
-        );
-        return success
-            ? AuthenticationResult.success
-            : AuthenticationResult.failure;
-      }
-      return AuthenticationResult.unavailable;
-    } catch (_) {
-      return AuthenticationResult.error;
-    } finally {
-      await _auth.stopAuthentication();
-    }
-  }
+  Future<AuthenticationResult> authenticateWithBiometrics() =>
+      _biometrics.unlock();
 
   /// Extracts the major version number from server version string.
   ///
@@ -109,7 +95,18 @@ class AuthService {
     );
 
     final data = jsonDecode(response.body);
-    return Map<String, dynamic>.from(data['result']);
+    final result = data is Map ? data['result'] : null;
+    if (result is! Map) {
+      // An unusable cookie is answered with a JSON-RPC error (code 100 on
+      // 17-20) and no `result`; say so instead of failing on the cast.
+      final error = data is Map ? data['error'] : null;
+      final reason = error is Map
+          ? (error['data'] is Map ? error['data']['message'] : null) ??
+                error['message']
+          : null;
+      throw Exception('Session expired${reason == null ? '' : ': $reason'}');
+    }
+    return Map<String, dynamic>.from(result);
   }
 
   /// Executes authenticated Odoo RPC call using existing session cookie.
@@ -173,6 +170,43 @@ class AuthService {
     return null;
   }
 
+  /// Checks whether [userId] is a portal / public (share) user.
+  ///
+  /// Portal users can never reach the Manufacturing back-end, so login is
+  /// stopped for them before the module and group checks — which they are not
+  /// allowed to read anyway, and which would otherwise surface as a generic
+  /// error instead of a clear "portal user" message.
+  ///
+  /// [callKw] performs the RPC using whichever transport the caller
+  /// authenticated with (raw session cookie or [OdooClient]).
+  ///
+  /// Returns:
+  /// • true → Server confirmed the account is a share (portal/public) user
+  /// • false → Internal user, or the flag could not be read (fails open so a
+  ///   permission quirk never blocks a legitimate internal user)
+  Future<bool> _isShareUser(
+    int userId,
+    Future<dynamic> Function(Map<String, dynamic> params) callKw,
+  ) async {
+    try {
+      final result = await callKw({
+        'model': 'res.users',
+        'method': 'read',
+        'args': [
+          [userId],
+          ['share'],
+        ],
+        'kwargs': {},
+      });
+      if (result is List && result.isNotEmpty) {
+        return result[0]['share'] == true;
+      }
+    } catch (_) {
+      // Unreadable is not a portal user: see above.
+    }
+    return false;
+  }
+
   /// Authenticates user with Odoo server and builds application session model.
   ///
   /// Supports two authentication modes:
@@ -208,15 +242,81 @@ class AuthService {
     sessionId,
   }) async {
     try {
-      final client = OdooClient(url);
-      final session;
+      final client = OdooClient(url, httpClient: OdooUserAgentClient());
+      final OdooSession session;
       int userId = 0;
       if (sessionId != null) {
         final sessionInfo = await getSessionInfo(url, sessionId);
 
+        // First thing once the session is accepted: an expired database is
+        // refused before any other check, and before anything is saved. The
+        // date is already in this answer, so no extra request is needed.
+        if (DatabaseExpiry.hasExpired(sessionInfo['expiration_date'])) {
+          throw const DatabaseExpiredException();
+        }
+
         final int userId = sessionInfo['uid'];
         final String serverVersion = sessionInfo['server_version'];
+        final userContext = sessionInfo['user_context'];
         final int majorVersion = parseMajorVersion(serverVersion);
+
+        // A session cookie left over from another account (or created for a
+        // trusted device without this code ever being checked) must not be
+        // accepted as proof that this login's credentials were verified.
+        final sessionUsername = sessionInfo['username'];
+        if (sessionUsername is String &&
+            sessionUsername.isNotEmpty &&
+            sessionUsername.toLowerCase() != username.trim().toLowerCase()) {
+          throw Exception(kSessionMismatchError);
+        }
+
+        // Portal users are refused before the module/group checks, which they
+        // have no read access to — otherwise this surfaces as a generic RPC
+        // error instead of a clear "portal user" message.
+        final isInternalUser = sessionInfo['is_internal_user'];
+        final bool isPortalUser = isInternalUser is bool
+            ? !isInternalUser
+            : await _isShareUser(
+                userId,
+                (params) => callKwWithSession(
+                  url: url,
+                  sessionId: sessionId,
+                  payload: {
+                    "jsonrpc": "2.0",
+                    "method": "call",
+                    "params": params,
+                    "id": 1,
+                  },
+                ),
+              );
+        if (isPortalUser) {
+          throw Exception(kPortalUserAccessDeniedError);
+        }
+
+        final moduleCount = await callKwWithSession(
+          url: url,
+          sessionId: sessionId,
+          payload: {
+            "jsonrpc": "2.0",
+            "method": "call",
+            "params": {
+              "model": "ir.module.module",
+              "method": "search_count",
+              "args": [
+                [
+                  ["name", "=", "mrp"],
+                  ["state", "=", "installed"],
+                ],
+              ],
+              "kwargs": {},
+            },
+            "id": 1,
+          },
+        );
+
+        if ((moduleCount ?? 0) <= 0) {
+          throw Exception("Module Not Installed");
+        }
 
         final userData = await callKwWithSession(
           url: url,
@@ -277,6 +377,86 @@ class AuthService {
               true;
         }
 
+        bool isManufacturingManager = false;
+        bool isManufacturingUser = false;
+        if (majorVersion >= 18) {
+          isManufacturingManager =
+              await callKwWithSession(
+                url: url,
+                sessionId: sessionId,
+                payload: {
+                  "jsonrpc": "2.0",
+                  "method": "call",
+                  "params": {
+                    "model": "res.users",
+                    "method": "has_group",
+                    "args": [userId, "mrp.group_mrp_manager"],
+                    "kwargs": {},
+                  },
+                  "id": 1,
+                },
+              ) ==
+              true;
+
+          isManufacturingUser =
+              await callKwWithSession(
+                url: url,
+                sessionId: sessionId,
+                payload: {
+                  "jsonrpc": "2.0",
+                  "method": "call",
+                  "params": {
+                    "model": "res.users",
+                    "method": "has_group",
+                    "args": [userId, "mrp.group_mrp_user"],
+                    "kwargs": {},
+                  },
+                  "id": 1,
+                },
+              ) ==
+              true;
+        } else {
+          isManufacturingManager =
+              await callKwWithSession(
+                url: url,
+                sessionId: sessionId,
+                payload: {
+                  "jsonrpc": "2.0",
+                  "method": "call",
+                  "params": {
+                    "model": "res.users",
+                    "method": "has_group",
+                    "args": ["mrp.group_mrp_manager"],
+                    "kwargs": {},
+                  },
+                  "id": 1,
+                },
+              ) ==
+              true;
+
+          isManufacturingUser =
+              await callKwWithSession(
+                url: url,
+                sessionId: sessionId,
+                payload: {
+                  "jsonrpc": "2.0",
+                  "method": "call",
+                  "params": {
+                    "model": "res.users",
+                    "method": "has_group",
+                    "args": ["mrp.group_mrp_user"],
+                    "kwargs": {},
+                  },
+                  "id": 1,
+                },
+              ) ==
+              true;
+        }
+
+        if (!isManufacturingManager && !isManufacturingUser) {
+          throw Exception(kManufacturingAccessDeniedError);
+        }
+
         List<int> allowedCompanyIds = [];
         if (majorVersion >= 13) {
           final companiesRes = await callKwWithSession(
@@ -311,8 +491,14 @@ class AuthService {
           userName: sessionInfo['name'],
           serverVersion: serverVersion,
           version: majorVersion,
-          userLang: sessionInfo['lang'],
-          userTimezone: sessionInfo['tz'],
+          // `session_info` has no top-level `lang` / `tz` in any version; they
+          // live in `user_context` (17-20: web/models/ir_http.py#session_info).
+          userLang: userContext is Map && userContext['lang'] is String
+              ? userContext['lang']
+              : sessionInfo['lang'],
+          userTimezone: userContext is Map && userContext['tz'] is String
+              ? userContext['tz']
+              : (sessionInfo['tz'] is String ? sessionInfo['tz'] : 'UTC'),
           partnerId: sessionInfo['partner_id'],
           companyId: company?['id'],
           companyName: company?['name'],
@@ -320,77 +506,161 @@ class AuthService {
           allowedCompanyIds: allowedCompanyIds,
         );
       } else {
-        session = await client.authenticate(database, username, password);
+        try {
+          session = await client.authenticate(database, username, password);
+        } on TypeError {
+          // For an account with a second factor, `/web/session/authenticate`
+          // answers `{"uid": null}` with no `session_info` on every version
+          // (17-20: web/controllers/session.py), which odoo_rpc then fails to
+          // read. The code has to go through `/web/login/totp` instead.
+          throw Exception(kTwoFactorRequiredError);
+        }
+
+        // First thing once the password is accepted: an expired database is
+        // refused before any other check, and before anything is saved. The
+        // client's own `authenticate` drops `expiration_date` from the session
+        // info, so it takes one more request to read it.
+        if (await DatabaseExpiry.isExpired(client)) {
+          throw const DatabaseExpiredException();
+        }
+
         userId = session.userId;
 
-        if (session != null) {
-          final userData = await client.callKw({
+        // Portal users are refused before the module/group checks, which
+        // they have no read access to — otherwise this surfaces as a
+        // generic RPC error instead of a clear "portal user" message.
+        final isPortalUser = await _isShareUser(
+          userId,
+          (params) => client.callKw(params),
+        );
+        if (isPortalUser) {
+          throw Exception(kPortalUserAccessDeniedError);
+        }
+
+        final moduleCount = await client.callKw({
+          'model': 'ir.module.module',
+          'method': 'search_count',
+          'args': [
+            [
+              ['name', '=', 'mrp'],
+              ['state', '=', 'installed'],
+            ],
+          ],
+          'kwargs': {},
+        });
+
+        if ((moduleCount ?? 0) <= 0) {
+          throw Exception("Module Not Installed");
+        }
+
+        final userData = await client.callKw({
+          'model': 'res.users',
+          'method': 'read',
+          'args': [
+            [userId],
+            ['company_id'],
+          ],
+          'kwargs': {},
+        });
+        final int majorVersion = parseMajorVersion(session.serverVersion);
+
+        bool isSystem = false;
+
+        if (majorVersion >= 18) {
+          isSystem = await client.callKw({
+            'model': 'res.users',
+            'method': 'has_group',
+            'args': [session.userId, 'base.group_system'],
+            'kwargs': {},
+          });
+        } else {
+          isSystem = await client.callKw({
+            'model': 'res.users',
+            'method': 'has_group',
+            'args': ['base.group_system'],
+            'kwargs': {},
+          });
+        }
+
+        bool isManufacturingManager = false;
+        bool isManufacturingUser = false;
+
+        if (majorVersion >= 18) {
+          isManufacturingManager =
+              await client.callKw({
+                'model': 'res.users',
+                'method': 'has_group',
+                'args': [session.userId, 'mrp.group_mrp_manager'],
+                'kwargs': {},
+              }) ==
+              true;
+
+          isManufacturingUser =
+              await client.callKw({
+                'model': 'res.users',
+                'method': 'has_group',
+                'args': [session.userId, 'mrp.group_mrp_user'],
+                'kwargs': {},
+              }) ==
+              true;
+        } else {
+          isManufacturingManager =
+              await client.callKw({
+                'model': 'res.users',
+                'method': 'has_group',
+                'args': ['mrp.group_mrp_manager'],
+                'kwargs': {},
+              }) ==
+              true;
+
+          isManufacturingUser =
+              await client.callKw({
+                'model': 'res.users',
+                'method': 'has_group',
+                'args': ['mrp.group_mrp_user'],
+                'kwargs': {},
+              }) ==
+              true;
+        }
+
+        if (!isManufacturingManager && !isManufacturingUser) {
+          throw Exception(kManufacturingAccessDeniedError);
+        }
+
+        List<int> allowedCompanyIds = [];
+        if (majorVersion >= 13) {
+          final companiesRes = await client.callKw({
             'model': 'res.users',
             'method': 'read',
             'args': [
-              [userId],
-              ['company_id'],
+              [session.userId],
+              ['company_ids'],
             ],
             'kwargs': {},
           });
-          final int majorVersion = parseMajorVersion(session.serverVersion);
-
-          bool isSystem = false;
-
-          if (majorVersion >= 18) {
-            isSystem = await client.callKw({
-              'model': 'res.users',
-              'method': 'has_group',
-              'args': [session.userId, 'base.group_system'],
-              'kwargs': {},
-            });
-          } else {
-            isSystem = await client.callKw({
-              'model': 'res.users',
-              'method': 'has_group',
-              'args': ['base.group_system'],
-              'kwargs': {},
-            });
+          if (companiesRes is List && companiesRes.isNotEmpty) {
+            allowedCompanyIds =
+                (companiesRes[0]['company_ids'] as List?)?.cast<int>() ?? [];
           }
-
-          List<int> allowedCompanyIds = [];
-          if (majorVersion >= 13) {
-            final companiesRes = await client.callKw({
-              'model': 'res.users',
-              'method': 'read',
-              'args': [
-                [session.userId],
-                ['company_ids'],
-              ],
-              'kwargs': {},
-            });
-            if (companiesRes is List && companiesRes.isNotEmpty) {
-              allowedCompanyIds =
-                  (companiesRes[0]['company_ids'] as List?)?.cast<int>() ?? [];
-            }
-          }
-          return SessionModel(
-            sessionId: session.id,
-            userName: session.userName,
-            userLogin: session.userLogin?.toString(),
-            userId: session.userId,
-            serverVersion: session.serverVersion,
-            userLang: session.userLang,
-            partnerId: session.partnerId,
-            userTimezone: session.userTz,
-            companyId: userData.isNotEmpty
-                ? userData[0]['company_id'][0]
-                : null,
-            companyName: userData.isNotEmpty
-                ? userData[0]['company_id'][1]
-                : null,
-            isSystem: isSystem,
-            version: majorVersion,
-            allowedCompanyIds: allowedCompanyIds,
-          );
         }
+        return SessionModel(
+          sessionId: session.id,
+          userName: session.userName,
+          userLogin: session.userLogin.toString(),
+          userId: session.userId,
+          serverVersion: session.serverVersion,
+          userLang: session.userLang,
+          partnerId: session.partnerId,
+          userTimezone: session.userTz,
+          companyId: userData.isNotEmpty ? userData[0]['company_id'][0] : null,
+          companyName: userData.isNotEmpty
+              ? userData[0]['company_id'][1]
+              : null,
+          isSystem: isSystem,
+          version: majorVersion,
+          allowedCompanyIds: allowedCompanyIds,
+        );
       }
-      return null;
     } catch (e) {
       rethrow;
     }

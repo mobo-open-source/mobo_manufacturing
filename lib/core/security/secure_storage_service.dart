@@ -1,13 +1,12 @@
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
-/// Provides secure storage operations for saving and retrieving user passwords.
+/// Provides secure storage operations for passwords and session ids.
 ///
 /// Uses platform secure storage:
-/// - Android: EncryptedSharedPreferences
+/// - Android: values encrypted with a key held in the Android Keystore
 /// - iOS: Keychain (first unlock of device)
 class SecureStorageService {
   static const _storage = FlutterSecureStorage(
-    aOptions: AndroidOptions(encryptedSharedPreferences: true),
     iOptions: IOSOptions(
       accessibility: KeychainAccessibility.first_unlock_this_device,
     ),
@@ -16,7 +15,7 @@ class SecureStorageService {
   /// Generates a unique key for storing password based on
   /// server URL, database name, and username.
   static String _passwordKey(String url, String database, String username) {
-    return 'odoo_pass_${url}_$database}_$username';
+    return 'odoo_pass_${url}_${database}_$username';
   }
 
   /// Saves password securely for given server, database and user.
@@ -50,7 +49,17 @@ class SecureStorageService {
     await _storage.delete(key: key);
   }
 
-  /// Deletes all stored passwords from secure storage.
+  /// Reads the value stored under [key], or null.
+  Future<String?> read(String key) => _storage.read(key: key);
+
+  /// Stores [value] under [key].
+  Future<void> write(String key, String value) =>
+      _storage.write(key: key, value: value);
+
+  /// Deletes the value stored under [key].
+  Future<void> delete(String key) => _storage.delete(key: key);
+
+  /// Deletes everything in secure storage: all passwords and session ids.
   Future<void> deleteAllPasswords() async {
     await _storage.deleteAll();
   }

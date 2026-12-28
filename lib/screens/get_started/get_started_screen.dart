@@ -101,6 +101,7 @@ class _GetStartedScreenState extends State<GetStartedScreen> {
 
     if (hasSeenGetStarted) {
       final authModel = await _authController.checkLoginStatus();
+      if (!mounted) return;
       await _authController.handleAuthentication(context, authModel);
     }
   }
@@ -178,8 +179,8 @@ class _GetStartedScreenState extends State<GetStartedScreen> {
                                 begin: Alignment.topCenter,
                                 end: Alignment.bottomCenter,
                                 colors: [
-                                  Colors.black.withOpacity(0.2),
-                                  Colors.black.withOpacity(0.5),
+                                  Colors.black.withValues(alpha: 0.2),
+                                  Colors.black.withValues(alpha: 0.5),
                                 ],
                               ),
                             ),
@@ -260,7 +261,9 @@ class _GetStartedScreenState extends State<GetStartedScreen> {
                                 backgroundColor: AppColors.primary,
                                 foregroundColor: Colors.white,
                                 elevation: 8,
-                                shadowColor: AppColors.primary.withOpacity(0.3),
+                                shadowColor: AppColors.primary.withValues(
+                                  alpha: 0.3,
+                                ),
                                 shape: RoundedRectangleBorder(
                                   borderRadius: BorderRadius.circular(16),
                                 ),
@@ -282,7 +285,7 @@ class _GetStartedScreenState extends State<GetStartedScreen> {
                             position: currentIndex.toDouble(),
                             decorator: DotsDecorator(
                               activeColor: Colors.white,
-                              color: Colors.white.withOpacity(0.4),
+                              color: Colors.white.withValues(alpha: 0.4),
                               size: Size.square(isLandscape ? 6.0 : 8.0),
                               activeSize: Size(
                                 isLandscape ? 12.0 : 16.0,

@@ -18,11 +18,13 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../Dashboard/pages/dashboard_mo.dart';
 import '../services/app_install_check.dart';
+import '../services/odoo_server_database.dart';
 import '../services/storage_service.dart';
 import '../widgets/login_layout.dart';
 import '../bloc/login/login_bloc.dart';
 import '../bloc/login/login_event.dart';
 import '../bloc/login/login_state.dart';
+import '../../shared/widgets/dialog_heading.dart';
 import 'reset_password.dart';
 
 /// Credentials-based login screen for user authentication.
@@ -154,26 +156,29 @@ class _CredentialsScreenState extends State<CredentialsScreen> {
         backgroundColor: Colors.white,
         surfaceTintColor: Colors.white,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-        titlePadding: const EdgeInsets.fromLTRB(24, 32, 24, 0),
+        titlePadding: EdgeInsets.zero,
         contentPadding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
         actionsPadding: const EdgeInsets.fromLTRB(24, 0, 24, 32),
-        title: Row(
-          children: [
-            const HugeIcon(
-              icon: HugeIcons.strokeRoundedAlertCircle,
-              color: AppStyle.primaryColor,
-              size: 24,
-            ),
-            const SizedBox(width: 12),
-            Text(
-              'Module Missing',
-              style: GoogleFonts.manrope(
-                fontWeight: FontWeight.bold,
-                fontSize: 20,
-                color: Colors.black,
+        title: DialogHeading(
+          padding: const EdgeInsets.fromLTRB(24, 32, 24, 0),
+          child: Row(
+            children: [
+              const HugeIcon(
+                icon: HugeIcons.strokeRoundedAlertCircle,
+                color: AppStyle.primaryColor,
+                size: 24,
               ),
-            ),
-          ],
+              const SizedBox(width: 12),
+              Text(
+                'Module Missing',
+                style: GoogleFonts.manrope(
+                  fontWeight: FontWeight.bold,
+                  fontSize: 20,
+                  color: Colors.black,
+                ),
+              ),
+            ],
+          ),
         ),
         content: Text(
           'The required "Manufacturing" module is not installed. Please contact your administrator to enable it.',
@@ -277,7 +282,7 @@ class _CredentialsScreenState extends State<CredentialsScreen> {
               List<String> urlHistory = prefs.getStringList('urlHistory') ?? [];
               bool isGetStarted = prefs.getBool('hasSeenGetStarted') ?? false;
 
-              await prefs.clear();
+              await OdooServerDatabase.clearPreferencesKeepingDatabases(prefs);
 
               await prefs.setStringList('urlHistory', urlHistory);
               await prefs.setBool('hasSeenGetStarted', isGetStarted);
@@ -304,6 +309,7 @@ class _CredentialsScreenState extends State<CredentialsScreen> {
               await userBox.clear();
               await workCenterBox.clear();
 
+              if (!context.mounted) return;
               Navigator.pushNamedAndRemoveUntil(
                 context,
                 '/login',
@@ -314,7 +320,11 @@ class _CredentialsScreenState extends State<CredentialsScreen> {
               }
               return;
             } else {
-              AppBootstrapper.reloadAppBlocs(context);
+              // Awaited so the dashboard opens with the company selector
+              // already filled instead of showing "No companies".
+              if (!context.mounted) return;
+              await AppBootstrapper.reloadAppBlocs(context);
+              if (!context.mounted) return;
               Navigator.of(context).pushReplacement(
                 PageRouteBuilder(
                   pageBuilder: (context, animation, secondaryAnimation) =>
@@ -542,6 +552,7 @@ class _CredentialsScreenState extends State<CredentialsScreen> {
         _usernameController.text.trim(),
       );
 
+      if (!mounted) return;
       context.read<LoginBloc>().add(
         LoginSubmitted(
           url: fullUrl,
@@ -552,6 +563,7 @@ class _CredentialsScreenState extends State<CredentialsScreen> {
         ),
       );
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _errorMessage = _parseLoginError(e.toString());
         _isLoading = false;

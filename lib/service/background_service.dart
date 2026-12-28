@@ -6,6 +6,8 @@ import 'package:timezone/data/latest.dart' as tz;
 
 import '../../MO/pages/MoForm/service/mo_form_service.dart';
 import '../../MO/pages/MoList/service/hive/models.dart';
+import '../core/network/device_user_agent.dart';
+import '../core/security/server_trust.dart';
 
 /// Manages a persistent background service to periodically sync and cache
 /// essential Odoo reference data (products, BOMs, users, work centers) into Hive.
@@ -115,7 +117,8 @@ class BackgroundService {
 
       await workCenterBox.clear();
       await workCenterBox.addAll(hiveWorkCenters);
-    } catch (e) {
+    } catch (_) {
+      // Offline or signed out: the lists cached last time stay in use.
     } finally {
       await Hive.box<HiveProduct>('products').close();
       await Hive.box<HiveBom>('bom').close();
@@ -131,6 +134,9 @@ class BackgroundService {
 /// Listens for stop signal from main app if needed.
 @pragma('vm:entry-point')
 void onStart(ServiceInstance service) async {
+  // This isolate does not run main(): read the device for its own requests.
+  await DeviceUserAgent.init();
+  await ServerTrust.install();
   await BackgroundService.initializeHive();
   await BackgroundService.loadDataInBackground();
 

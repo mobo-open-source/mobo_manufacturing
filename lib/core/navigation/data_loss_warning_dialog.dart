@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:hugeicons/hugeicons.dart';
 
 import '../../globals.dart';
+import '../../shared/widgets/mobo/mobo_theme.dart';
 
 /// Dialog shown when user is about to lose unsaved data.
 ///
@@ -37,11 +38,11 @@ class DataLossWarningDialog extends StatelessWidget {
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
     /// Primary color adapts for dark mode contrast
-    final primaryColor = isDark ? Colors.white : AppStyle.primaryColor;
+    final primaryColor = AppStyle.primaryColor;
 
     return Dialog(
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-      backgroundColor: isDark ? Colors.grey[900] : Colors.white,
+      backgroundColor: MoboTheme.surface(isDark),
       child: Padding(
         padding: const EdgeInsets.all(24),
         child: Column(
@@ -50,13 +51,13 @@ class DataLossWarningDialog extends StatelessWidget {
             /// Warning Icon Container
             Container(
               decoration: BoxDecoration(
-                color: isDark ? primaryColor : primaryColor.withOpacity(0.1),
+                color: primaryColor.withValues(alpha: isDark ? 0.18 : 0.1),
                 shape: BoxShape.circle,
               ),
               padding: const EdgeInsets.all(16),
               child: Icon(
                 HugeIcons.strokeRoundedAlert02,
-                color: isDark ? Colors.black : primaryColor,
+                color: primaryColor,
                 size: 32,
               ),
             ),
@@ -94,9 +95,7 @@ class DataLossWarningDialog extends StatelessWidget {
                       padding: const EdgeInsets.symmetric(vertical: 12),
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(12),
-                        side: BorderSide(
-                          color: isDark ? Colors.grey[600]! : Colors.grey[300]!,
-                        ),
+                        side: BorderSide(color: primaryColor),
                       ),
                     ),
                     onPressed: () => Navigator.pop(context, false),
@@ -105,7 +104,7 @@ class DataLossWarningDialog extends StatelessWidget {
                       style: TextStyle(
                         fontSize: 14,
                         fontWeight: FontWeight.w500,
-                        color: isDark ? Colors.grey[300]! : Colors.grey[700]!,
+                        color: primaryColor,
                       ),
                     ),
                   ),
@@ -129,7 +128,7 @@ class DataLossWarningDialog extends StatelessWidget {
                       confirmText,
                       style: TextStyle(
                         fontSize: 14,
-                        color: isDark ? Colors.black : Colors.white,
+                        color: Colors.white,
                         fontWeight: FontWeight.w600,
                       ),
                     ),

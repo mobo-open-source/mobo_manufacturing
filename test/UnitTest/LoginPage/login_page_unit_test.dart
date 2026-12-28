@@ -12,7 +12,6 @@ void main() {
   });
 
   group("NetworkService.fetchDatabaseList - ", () {
-
     test(
       'should return a list of database names when the server responds successfully',
       () async {

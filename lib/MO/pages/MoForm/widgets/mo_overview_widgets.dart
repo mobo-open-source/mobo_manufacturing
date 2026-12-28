@@ -4,6 +4,7 @@ import '../models/stock_move.dart';
 import '../service/mo_form_service.dart';
 import 'package:intl/intl.dart';
 import 'status_chip.dart';
+import 'mo_table_card.dart';
 
 /// Builds the header summary card widget for the MO Overview page.
 ///
@@ -16,7 +17,8 @@ import 'status_chip.dart';
 /// • Total real cost (based on to-consume qty)
 /// • Expected receipt/finish date (formatted)
 ///
-/// Fetches additional product details from Odoo when needed.
+/// Fetches the unit costs of the produced product and the components from
+/// Odoo, in one request.
 /// Uses dark/light theme awareness for styling.
 Future<Widget> buildHeaderCard(
   bool isDark,
@@ -27,20 +29,20 @@ Future<Widget> buildHeaderCard(
   final odooMoService = MoFormService();
   await odooMoService.initializeClient();
 
-  // Fetch details of the main produced product
-  List<dynamic> productDetails = await odooMoService.loadProductDetails(
-    moItem[0]['product_id'][0],
-  );
+  // The cost of the produced product and of every component, in one request.
+  final mainProductId = moItem[0]['product_id'][0] as int?;
+  final unitCosts = await odooMoService.loadUnitCosts([
+    mainProductId,
+    for (final product in moveProducts) product.productId?[0] as int?,
+  ]);
+  final mainUnitCost = unitCosts[mainProductId] ?? 0.0;
 
   // ─── Calculate total costs ──────────────────────────────────────────────
   double totalMoCost = 0;
   double totalRealCost = 0;
 
   for (var product in moveProducts) {
-    List<dynamic> productDetails = await odooMoService.loadProductDetails(
-      product.productId?[0],
-    );
-    double unitCost = productDetails[0]['standard_price'] ?? 0.0;
+    double unitCost = unitCosts[product.productId?[0]] ?? 0.0;
 
     // MO cost: use available qty if present, else planned to-consume
     double moCost = (product.availability != null && product.availability! > 0)
@@ -66,202 +68,165 @@ Future<Widget> buildHeaderCard(
     formattedDate = '-';
   }
 
-  return Container(
-    margin: const EdgeInsets.only(bottom: 24),
-    decoration: BoxDecoration(
-      color: isDark ? Colors.grey[850] : Colors.white,
-      borderRadius: BorderRadius.circular(16),
-      boxShadow: [
-        BoxShadow(
-          color: isDark
-              ? Colors.black.withOpacity(0.18)
-              : Colors.black.withOpacity(0.06),
-          blurRadius: 12,
-          offset: const Offset(0, 4),
-        ),
-      ],
-    ),
-    child: Padding(
-      padding: const EdgeInsets.all(20),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // MO name / title
-          Text(
-            moItem[0]['name'] ?? 'Item Name',
-            style: TextStyle(
-              fontSize: 22,
-              fontWeight: FontWeight.bold,
-              color: isDark ? Colors.white : Colors.black,
-            ),
+  return MoTableCard(
+    title: moItem[0]['name'] ?? 'Item Name',
+    trailing: buildStatusMrp(moItem[0]['state'], isDark),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        // Produced product name
+        Text(
+          moItem[0]['product_id'][1] ?? '',
+          style: TextStyle(
+            fontSize: 16,
+            color: isDark ? Colors.white : Colors.black87,
           ),
-          const SizedBox(height: 12),
-          Divider(color: Colors.grey.shade400, thickness: 1.2),
-          const SizedBox(height: 12),
+        ),
+        const SizedBox(height: 16),
 
-          // Product name + status
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Expanded(
-                child: Text(
-                  moItem[0]['product_id'][1] ?? '',
+        // Quantity + Unit Cost
+        Row(
+          children: [
+            Expanded(
+              child: RichText(
+                text: TextSpan(
                   style: TextStyle(
                     fontSize: 16,
                     color: isDark ? Colors.white : Colors.black87,
                   ),
-                ),
-              ),
-              buildStatusMrp(moItem[0]['state'], isDark),
-            ],
-          ),
-          const SizedBox(height: 16),
-
-          // Quantity + Unit Cost
-          Row(
-            children: [
-              Expanded(
-                child: RichText(
-                  text: TextSpan(
-                    style: TextStyle(
-                      fontSize: 16,
-                      color: isDark ? Colors.white : Colors.black87,
+                  children: [
+                    TextSpan(
+                      text: 'Quantity: ',
+                      style: TextStyle(
+                        fontSize: 16,
+                        color: isDark ? Colors.white : Colors.black87,
+                      ),
                     ),
-                    children: [
-                      TextSpan(
-                        text: 'Quantity: ',
-                        style: TextStyle(
-                          fontSize: 16,
-                          color: isDark ? Colors.white : Colors.black87,
-                        ),
+                    TextSpan(
+                      text: '${moItem[0]['product_qty'] ?? 0}',
+                      style: TextStyle(
+                        fontSize: 16,
+                        color: isDark ? Colors.white : Colors.black87,
                       ),
-                      TextSpan(
-                        text: '${moItem[0]['product_qty'] ?? 0}',
-                        style: TextStyle(
-                          fontSize: 16,
-                          color: isDark ? Colors.white : Colors.black87,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              Expanded(
-                child: RichText(
-                  text: TextSpan(
-                    style: TextStyle(
-                      fontSize: 16,
-                      color: isDark ? Colors.white : Colors.black87,
                     ),
-                    children: [
-                      TextSpan(
-                        text: 'Unit Cost: ',
-                        style: TextStyle(
-                          color: isDark ? Colors.white : Colors.black87,
-                        ),
-                      ),
-                      TextSpan(
-                        text:
-                            '${productDetails[0]['standard_price']?.toStringAsFixed(2) ?? 0.0}',
-                        style: TextStyle(
-                          fontWeight: FontWeight.normal,
-                          color: isDark ? Colors.white : Colors.black87,
-                        ),
-                      ),
-                    ],
-                  ),
+                  ],
                 ),
               ),
-            ],
-          ),
-          const SizedBox(height: 16),
-
-          // Total MO Cost + Real Cost
-          Row(
-            children: [
-              Expanded(
-                child: RichText(
-                  text: TextSpan(
-                    style: TextStyle(
-                      fontSize: 16,
-                      color: isDark ? Colors.white : Colors.black87,
-                    ),
-                    children: [
-                      TextSpan(
-                        text: 'MO Cost: ',
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: isDark ? Colors.white : Colors.black87,
-                        ),
-                      ),
-                      TextSpan(
-                        text: totalMoCost.toStringAsFixed(2),
-                        style: TextStyle(
-                          fontWeight: FontWeight.normal,
-                          color: isDark ? Colors.white : Colors.black87,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              Expanded(
-                child: RichText(
-                  text: TextSpan(
-                    style: TextStyle(
-                      fontSize: 16,
-                      color: isDark ? Colors.white : Colors.black87,
-                    ),
-                    children: [
-                      TextSpan(
-                        text: 'Real Cost: ',
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: isDark ? Colors.white : Colors.black87,
-                        ),
-                      ),
-                      TextSpan(
-                        text: totalRealCost.toStringAsFixed(2),
-                        style: TextStyle(
-                          fontWeight: FontWeight.normal,
-                          color: isDark ? Colors.white : Colors.black87,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 16),
-
-          // Expected Receipt / Finish Date
-          RichText(
-            text: TextSpan(
-              style: TextStyle(
-                fontSize: 16,
-                color: isDark ? Colors.white : Colors.black87,
-              ),
-              children: [
-                TextSpan(
-                  text: 'Receipt: ',
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    color: isDark ? Colors.white : Colors.black,
-                  ),
-                ),
-                TextSpan(
-                  text: "Expected $formattedDate",
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    color: isDark ? Colors.white : Colors.orange,
-                  ),
-                ),
-              ],
             ),
+            Expanded(
+              child: RichText(
+                text: TextSpan(
+                  style: TextStyle(
+                    fontSize: 16,
+                    color: isDark ? Colors.white : Colors.black87,
+                  ),
+                  children: [
+                    TextSpan(
+                      text: 'Unit Cost: ',
+                      style: TextStyle(
+                        color: isDark ? Colors.white : Colors.black87,
+                      ),
+                    ),
+                    TextSpan(
+                      text: mainUnitCost.toStringAsFixed(2),
+                      style: TextStyle(
+                        fontWeight: FontWeight.normal,
+                        color: isDark ? Colors.white : Colors.black87,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+
+        // Total MO Cost + Real Cost
+        Row(
+          children: [
+            Expanded(
+              child: RichText(
+                text: TextSpan(
+                  style: TextStyle(
+                    fontSize: 16,
+                    color: isDark ? Colors.white : Colors.black87,
+                  ),
+                  children: [
+                    TextSpan(
+                      text: 'MO Cost: ',
+                      style: TextStyle(
+                        fontWeight: FontWeight.bold,
+                        color: isDark ? Colors.white : Colors.black87,
+                      ),
+                    ),
+                    TextSpan(
+                      text: totalMoCost.toStringAsFixed(2),
+                      style: TextStyle(
+                        fontWeight: FontWeight.normal,
+                        color: isDark ? Colors.white : Colors.black87,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            Expanded(
+              child: RichText(
+                text: TextSpan(
+                  style: TextStyle(
+                    fontSize: 16,
+                    color: isDark ? Colors.white : Colors.black87,
+                  ),
+                  children: [
+                    TextSpan(
+                      text: 'Real Cost: ',
+                      style: TextStyle(
+                        fontWeight: FontWeight.bold,
+                        color: isDark ? Colors.white : Colors.black87,
+                      ),
+                    ),
+                    TextSpan(
+                      text: totalRealCost.toStringAsFixed(2),
+                      style: TextStyle(
+                        fontWeight: FontWeight.normal,
+                        color: isDark ? Colors.white : Colors.black87,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+
+        // Expected Receipt / Finish Date
+        RichText(
+          text: TextSpan(
+            style: TextStyle(
+              fontSize: 16,
+              color: isDark ? Colors.white : Colors.black87,
+            ),
+            children: [
+              TextSpan(
+                text: 'Receipt: ',
+                style: TextStyle(
+                  fontWeight: FontWeight.bold,
+                  color: isDark ? Colors.white : Colors.black,
+                ),
+              ),
+              TextSpan(
+                text: "Expected $formattedDate",
+                style: TextStyle(
+                  fontWeight: FontWeight.bold,
+                  color: Colors.orange,
+                ),
+              ),
+            ],
           ),
-        ],
-      ),
+        ),
+      ],
     ),
   );
 }
@@ -274,7 +239,7 @@ Future<Widget> buildHeaderCard(
 /// • Operations section (work orders) with status chips and durations
 /// • Total row with aggregated costs and operation hours
 ///
-/// Fetches unit costs from Odoo for each component.
+/// Fetches the unit costs of the components from Odoo, in one request.
 /// Calculates MO cost (availability-aware) and real cost (planned consumption).
 Future<Widget> buildMaterialTable(
   bool isDark,
@@ -283,6 +248,11 @@ Future<Widget> buildMaterialTable(
 ) async {
   final odooMoService = MoFormService();
   await odooMoService.initializeClient();
+
+  // The cost of every component, in one request.
+  final unitCosts = await odooMoService.loadUnitCosts([
+    for (final product in moveProducts) product.productId?[0] as int?,
+  ]);
 
   // ─── Prepare component rows ─────────────────────────────────────────────
   List<Map<String, dynamic>> materialsData = [];
@@ -293,10 +263,7 @@ Future<Widget> buildMaterialTable(
   double totalOperationQuantity = 0;
 
   for (var product in moveProducts) {
-    List<dynamic> productDetails = await odooMoService.loadProductDetails(
-      product.productId?[0],
-    );
-    double unitCost = productDetails[0]['standard_price'] ?? 0.0;
+    double unitCost = unitCosts[product.productId?[0]] ?? 0.0;
 
     // MO cost prefers available qty if present
     double moCost = (product.availability != null && product.availability! > 0)
@@ -316,7 +283,7 @@ Future<Widget> buildMaterialTable(
     });
   }
   for (var operation in workOrders) {
-    final opQuantityStr = operation.formattedDuration ?? '0:00';
+    final opQuantityStr = operation.formattedDuration;
     final parts = opQuantityStr.split(':');
 
     if (parts.length == 2) {
@@ -326,271 +293,208 @@ Future<Widget> buildMaterialTable(
       totalOperationQuantity += hours + (minutes / 60);
     }
   }
-  return SingleChildScrollView(
-    scrollDirection: Axis.horizontal,
-    child: Padding(
-      padding: const EdgeInsets.symmetric(vertical: 8.0),
-      child: Table(
-        columnWidths: const {
-          0: FixedColumnWidth(200),
-          1: FixedColumnWidth(180),
-          2: FixedColumnWidth(100),
-          3: FixedColumnWidth(100),
-          4: FixedColumnWidth(100),
-          5: FixedColumnWidth(100),
-        },
-        defaultVerticalAlignment: TableCellVerticalAlignment.middle,
-        children: [
-          // ─── Header Row (only if there are materials) ─────────────────────
-          if (materialsData.isNotEmpty)
-            TableRow(
-              decoration: BoxDecoration(
-                color: isDark ? Colors.grey[800] : Colors.grey[300],
+  final headTextStyle = TextStyle(
+    fontWeight: FontWeight.w600,
+    fontSize: 13,
+    color: isDark ? Colors.white : Colors.black87,
+  );
+  final dataTextStyle = TextStyle(
+    fontSize: 13,
+    color: isDark ? Colors.white70 : Colors.black87,
+  );
+  final sectionHeaderColor = isDark ? Colors.grey[800] : Colors.grey[100];
+
+  return MoTableCard(
+    title: 'Components & Operations',
+    child: SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      // Same outlined frame and grid rules as every other MO table. This one
+      // stays a raw Table rather than buildCleanDataTable because its section
+      // header rows are interleaved with the data rows, which DataTable can't
+      // express.
+      child: tableGridFrame(
+        isDark: isDark,
+        child: Table(
+          columnWidths: const {
+            0: FixedColumnWidth(200),
+            1: FixedColumnWidth(180),
+            2: FixedColumnWidth(100),
+            3: FixedColumnWidth(100),
+            4: FixedColumnWidth(100),
+            5: FixedColumnWidth(100),
+          },
+          border: tableGridInsideBorder(isDark),
+          defaultVerticalAlignment: TableCellVerticalAlignment.middle,
+          children: [
+            // ─── Header Row (only if there are materials) ─────────────────────
+            if (materialsData.isNotEmpty)
+              TableRow(
+                decoration: BoxDecoration(color: sectionHeaderColor),
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.all(8.0),
+                    child: Text('Description', style: headTextStyle),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.all(8.0),
+                    child: Text('Status', style: headTextStyle),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.all(8.0),
+                    child: Text('Quantity', style: headTextStyle),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.all(8.0),
+                    child: Text('Unit Cost', style: headTextStyle),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.all(8.0),
+                    child: Text('MO Cost', style: headTextStyle),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.all(8.0),
+                    child: Text('Real Cost', style: headTextStyle),
+                  ),
+                ],
               ),
-              children: [
-                Padding(
-                  padding: EdgeInsets.all(8.0),
-                  child: Text(
-                    'Description',
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      color: isDark ? Colors.white : Colors.black,
+
+            // ─── Component Rows ─────────────────────────────────────────────────
+            ...materialsData.map(
+              (data) => TableRow(
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.all(8.0),
+                    child: Text(data['description'], style: dataTextStyle),
+                  ),
+                  const Padding(padding: EdgeInsets.all(8.0), child: Text('')),
+                  Padding(
+                    padding: const EdgeInsets.all(8.0),
+                    child: Text(
+                      data['quantity'].toStringAsFixed(2),
+                      style: dataTextStyle,
                     ),
                   ),
-                ),
-                Padding(
-                  padding: EdgeInsets.all(8.0),
-                  child: Text(
-                    'Status',
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      color: isDark ? Colors.white : Colors.black,
+                  Padding(
+                    padding: const EdgeInsets.all(8.0),
+                    child: Text(
+                      data['unitCost'].toStringAsFixed(2),
+                      style: dataTextStyle,
                     ),
                   ),
-                ),
-                Padding(
-                  padding: EdgeInsets.all(8.0),
-                  child: Text(
-                    'Quantity',
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      color: isDark ? Colors.white : Colors.black,
+                  Padding(
+                    padding: const EdgeInsets.all(8.0),
+                    child: Text(
+                      data['moCost'].toStringAsFixed(2),
+                      style: dataTextStyle,
                     ),
                   ),
-                ),
-                Padding(
-                  padding: EdgeInsets.all(8.0),
-                  child: Text(
-                    'Unit Cost',
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      color: isDark ? Colors.white : Colors.black,
+                  Padding(
+                    padding: const EdgeInsets.all(8.0),
+                    child: Text(
+                      data['realCost'].toStringAsFixed(2),
+                      style: dataTextStyle,
                     ),
                   ),
-                ),
-                Padding(
-                  padding: EdgeInsets.all(8.0),
-                  child: Text(
-                    'MO Cost',
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      color: isDark ? Colors.white : Colors.black,
-                    ),
-                  ),
-                ),
-                Padding(
-                  padding: EdgeInsets.all(8.0),
-                  child: Text(
-                    'Real Cost',
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      color: isDark ? Colors.white : Colors.black,
-                    ),
-                  ),
-                ),
-              ],
+                ],
+              ),
             ),
 
-          // ─── Component Rows ─────────────────────────────────────────────────
-          ...materialsData.map(
-            (data) => TableRow(
+            // ─── Operations Section Header ──────────────────────────────────────
+            if (workOrders.isNotEmpty)
+              TableRow(
+                decoration: BoxDecoration(color: sectionHeaderColor),
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.all(8.0),
+                    child: Text(
+                      'Operations',
+                      style: headTextStyle.copyWith(fontSize: 14),
+                    ),
+                  ),
+                  const Padding(padding: EdgeInsets.all(8.0), child: Text('')),
+                  const Padding(padding: EdgeInsets.all(8.0), child: Text('')),
+                  const Padding(padding: EdgeInsets.all(8.0), child: Text('')),
+                  const Padding(padding: EdgeInsets.all(8.0), child: Text('')),
+                  const Padding(padding: EdgeInsets.all(8.0), child: Text('')),
+                ],
+              ),
+
+            // ─── Work Order Rows ────────────────────────────────────────────────
+            ...workOrders.map(
+              (operation) => TableRow(
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.all(8.0),
+                    child: Text(
+                      operation.operation ?? 'Unnamed Operation',
+                      style: dataTextStyle,
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.all(8.0),
+                    child: Text(operation.state ?? ""),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.all(8.0),
+                    child: Text(
+                      operation.formattedDuration,
+                      style: dataTextStyle,
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.all(8.0),
+                    child: Text(
+                      operation.costsHour?.toStringAsFixed(2) ?? '0.00',
+                      style: dataTextStyle,
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.all(8.0),
+                    child: Text('-', style: dataTextStyle),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.all(8.0),
+                    child: Text('-', style: dataTextStyle),
+                  ),
+                ],
+              ),
+            ),
+
+            // ─── Total Row ──────────────────────────────────────────────────────
+            TableRow(
+              decoration: BoxDecoration(color: sectionHeaderColor),
               children: [
                 Padding(
                   padding: const EdgeInsets.all(8.0),
+                  child: Text('Total', style: headTextStyle),
+                ),
+                const Padding(padding: EdgeInsets.all(8.0), child: Text('')),
+                Padding(
+                  padding: const EdgeInsets.all(8.0),
                   child: Text(
-                    data['description'],
-                    style: TextStyle(
-                      fontWeight: FontWeight.normal,
-                      color: isDark ? Colors.white : Colors.black,
-                    ),
+                    totalOperationQuantity.toStringAsFixed(2),
+                    style: headTextStyle,
                   ),
                 ),
                 const Padding(padding: EdgeInsets.all(8.0), child: Text('')),
                 Padding(
                   padding: const EdgeInsets.all(8.0),
                   child: Text(
-                    data['quantity'].toStringAsFixed(2),
-                    style: TextStyle(
-                      fontWeight: FontWeight.normal,
-                      color: isDark ? Colors.white : Colors.black,
-                    ),
+                    totalMoCost.toStringAsFixed(2),
+                    style: headTextStyle,
                   ),
                 ),
                 Padding(
                   padding: const EdgeInsets.all(8.0),
                   child: Text(
-                    data['unitCost'].toStringAsFixed(2),
-                    style: TextStyle(
-                      fontWeight: FontWeight.normal,
-                      color: isDark ? Colors.white : Colors.black,
-                    ),
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.all(8.0),
-                  child: Text(
-                    data['moCost'].toStringAsFixed(2),
-                    style: TextStyle(
-                      fontWeight: FontWeight.normal,
-                      color: isDark ? Colors.white : Colors.black,
-                    ),
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.all(8.0),
-                  child: Text(
-                    data['realCost'].toStringAsFixed(2),
-                    style: TextStyle(
-                      fontWeight: FontWeight.normal,
-                      color: isDark ? Colors.white : Colors.black,
-                    ),
+                    totalRealCost.toStringAsFixed(2),
+                    style: headTextStyle,
                   ),
                 ),
               ],
             ),
-          ),
-
-          // ─── Operations Section Header ──────────────────────────────────────
-          if (workOrders.isNotEmpty)
-            TableRow(
-              decoration: BoxDecoration(
-                color: isDark ? Colors.grey[800] : Colors.grey[300],
-              ),
-              children: [
-                Padding(
-                  padding: EdgeInsets.all(8.0),
-                  child: Text(
-                    'Operations',
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      fontSize: 16,
-                      color: isDark ? Colors.white : Colors.black,
-                    ),
-                  ),
-                ),
-                Padding(padding: EdgeInsets.all(8.0), child: Text('')),
-                Padding(padding: EdgeInsets.all(8.0), child: Text('')),
-                Padding(padding: EdgeInsets.all(8.0), child: Text('')),
-                Padding(padding: EdgeInsets.all(8.0), child: Text('')),
-                Padding(padding: EdgeInsets.all(8.0), child: Text('')),
-              ],
-            ),
-
-          // ─── Work Order Rows ────────────────────────────────────────────────
-          ...workOrders.map(
-            (operation) => TableRow(
-              children: [
-                Padding(
-                  padding: const EdgeInsets.all(8.0),
-                  child: Text(
-                    operation.operation ?? 'Unnamed Operation',
-                    style: TextStyle(
-                      fontWeight: FontWeight.normal,
-                      color: isDark ? Colors.white : Colors.black,
-                    ),
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.all(8.0),
-                  child: buildStatusChip(operation.state, isDark),
-                ),
-                Padding(
-                  padding: const EdgeInsets.all(8.0),
-                  child: Text(
-                    operation.formattedDuration ?? '0.00',
-                    style: TextStyle(
-                      fontWeight: FontWeight.normal,
-                      color: isDark ? Colors.white : Colors.black,
-                    ),
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.all(8.0),
-                  child: Text(
-                    operation.costs_hour?.toStringAsFixed(2) ?? '0.00',
-                    style: TextStyle(
-                      fontWeight: FontWeight.normal,
-                      color: isDark ? Colors.white : Colors.black,
-                    ),
-                  ),
-                ),
-                const Padding(padding: EdgeInsets.all(8.0), child: Text('-')),
-                const Padding(padding: EdgeInsets.all(8.0), child: Text('-')),
-              ],
-            ),
-          ),
-
-          // ─── Total Row ──────────────────────────────────────────────────────
-          TableRow(
-            decoration: BoxDecoration(
-              color: isDark ? Colors.grey[800] : Colors.grey[300],
-            ),
-            children: [
-              Padding(
-                padding: const EdgeInsets.all(8.0),
-                child: Text(
-                  'Total',
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    color: isDark ? Colors.white : Colors.black,
-                  ),
-                ),
-              ),
-              const Padding(padding: EdgeInsets.all(8.0), child: Text('')),
-              Padding(
-                padding: const EdgeInsets.all(8.0),
-                child: Text(
-                  totalOperationQuantity.toStringAsFixed(2),
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    color: isDark ? Colors.white : Colors.black,
-                  ),
-                ),
-              ),
-              const Padding(padding: EdgeInsets.all(8.0), child: Text('')),
-              Padding(
-                padding: const EdgeInsets.all(8.0),
-                child: Text(
-                  totalMoCost.toStringAsFixed(2),
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    color: isDark ? Colors.white : Colors.black,
-                  ),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.all(8.0),
-                child: Text(
-                  totalRealCost.toStringAsFixed(2),
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    color: isDark ? Colors.white : Colors.black,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ],
+          ],
+        ),
       ),
     ),
   );

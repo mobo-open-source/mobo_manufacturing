@@ -16,7 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 1.0.3+16
+version: 1.0.4+18
 
 
 
@@ -43,7 +43,6 @@ dependencies:
   shimmer: ^3.0.0
   table_calendar: ^3.2.0
   fl_chart: ^0.68.0
-  dropdown_search: ^5.0.6
   image_picker: ^1.1.2
   path_provider: ^2.1.5
   pdf: ^3.10.7
@@ -52,8 +51,9 @@ dependencies:
   webview_flutter: ^4.13.0
   loading_animation_widget: ^1.3.0
   url_launcher: ^6.3.2
+  # Update Required dialog on the dashboard; 13.x, not 14.
+  upgrader: ^13.8.0
   google_fonts: ^6.3.2
-  flutter_switch: ^0.3.2
   dropdown_button2: ^2.3.9
   carousel_slider: ^5.1.1
   dots_indicator: ^4.0.1
@@ -61,20 +61,35 @@ dependencies:
   hive_ce_flutter: ^2.3.4
   flutter_background_service: ^5.1.0
   flutter_snake_navigationbar: ^0.6.1
+  flutter_speed_dial: ^7.0.0
   video_player: ^2.8.1
   file_picker: ^10.3.3
   flutter_inappwebview: ^6.1.5
   connectivity_plus: ^7.0.0
   flutter_secure_storage: ^10.0.0
   lottie: ^3.1.2
-  bloc_test: ^10.0.0
   timezone: ^0.9.4
   flutter_rating_bar: ^4.0.1
   in_app_review: ^2.0.11
   flutter_svg: ^2.1.0
+  # The app version in the User-Agent sent to Odoo (DeviceUserAgent); the
+  # update dialog's tests also build their own package info from it.
+  package_info_plus: any
+  # The phone model in that User-Agent.
+  device_info_plus: ^12.4.0
+  # Certificate fingerprints (ServerTrust).
+  crypto: ^3.0.7
+  # OdooUserAgentClient wraps http's client (already used by the login
+  # services; it was only a transitive dependency).
+  http: ^1.6.0
 
+  # Dates and numbers; was only a transitive dependency.
+  intl: ^0.20.2
 dev_dependencies:
+  bloc_test: ^10.0.0
   mocktail: ^1.0.3
+  # The update dialog's tests build their own versions.
+  version: any
   flutter_test:
     sdk: flutter
 
@@ -85,7 +100,7 @@ dev_dependencies:
   # rules and activating additional ones.
   flutter_lints: ^5.0.0
   flutter_launcher_icons: ^0.13.1
-  hive_ce_generator: ^1.10.0
+  hive_ce_generator: ^1.9.3
   build_runner: ^2.4.6
   change_app_package_name: ^1.5.0
 
@@ -129,13 +144,11 @@ flutter:
   # list giving the asset and other descriptors for the font. For
   # example:
   fonts:
-      - family: Yaro
-        fonts:
-          - asset: fonts/YaroRg-Bold.ttf
       - family: Manrope
         fonts:
           - asset: fonts/Manrope-Regular.ttf
           - asset: fonts/Manrope-Bold.ttf
+            weight: 700
   #   - family: Schyler
   #     fonts:
   #       - asset: fonts/Schyler-Regular.ttf

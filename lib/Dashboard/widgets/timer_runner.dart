@@ -76,7 +76,7 @@ class _RunningTimerState extends State<RunningTimer> {
                   width: 250,
                   height: 250,
                   decoration: BoxDecoration(
-                    color: AppStyle.primaryColor.withOpacity(0.5),
+                    color: AppStyle.primaryColor.withValues(alpha: 0.5),
                     shape: BoxShape.circle,
                   ),
                   alignment: Alignment.center,

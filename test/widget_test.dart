@@ -1,29 +1,51 @@
-// This is a basic Flutter widget test.
-//
-// To perform an interaction with a widget in your test, use the WidgetTester
-// utility in the flutter_test package. For example, you can send tap and scroll
-// gestures. You can also use WidgetTester to find child widgets in the widget
-// tree, read text, and verify that the values of widget properties are correct.
-
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:google_fonts/google_fonts.dart';
 import 'package:mobo_manufacturing_app/LoginPage/pages/login_page.dart';
+import 'package:mobo_manufacturing_app/core/providers/motion_provider.dart';
+import 'package:mobo_manufacturing_app/core/providers/theme_provider.dart';
+import 'package:mobo_manufacturing_app/main.dart';
+import 'package:mobo_manufacturing_app/screens/get_started/get_started_screen.dart';
+import 'package:mobo_manufacturing_app/screens/splash/video_splash_screen.dart';
+import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
+/// Smoke test of the app root: [LoginApp] with the providers it reads, as
+/// `main()` builds it, on a first run (nothing stored).
 void main() {
-  testWidgets('Counter increments smoke test', (WidgetTester tester) async {
-    // Build our app and trigger a frame.
-    await tester.pumpWidget(const LoginScreen());
+  TestWidgetsFlutterBinding.ensureInitialized();
+  GoogleFonts.config.allowRuntimeFetching = false;
 
-    // Verify that our counter starts at 0.
-    expect(find.text('0'), findsOneWidget);
-    expect(find.text('1'), findsNothing);
+  setUp(() => SharedPreferences.setMockInitialValues({}));
 
-    // Tap the '+' icon and trigger a frame.
-    await tester.tap(find.byIcon(Icons.add));
+  testWidgets('first run: splash, then Get Started, then the login screen', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider(create: (_) => MotionProvider()),
+          ChangeNotifierProvider(create: (_) => ThemeProvider()),
+        ],
+        child: const LoginApp(),
+      ),
+    );
+    expect(find.byType(VideoSplashScreen), findsOneWidget);
+
+    // There is no video plugin under test, so the splash moves on at once
+    // (as it does when its video fails), and the app-open count it records
+    // after 2s is let through.
     await tester.pump();
+    await tester.pump(const Duration(seconds: 3));
+    expect(find.byType(VideoSplashScreen), findsNothing);
+    expect(find.byType(GetStartedScreen), findsOneWidget);
 
-    // Verify that our counter has incremented.
-    expect(find.text('0'), findsNothing);
-    expect(find.text('1'), findsOneWidget);
+    await tester.tap(find.text('Get Started'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.byType(GetStartedScreen), findsNothing);
+    expect(find.byType(LoginScreen), findsOneWidget);
+    // Onboarding is not shown again on the next launch.
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getBool('hasSeenGetStarted'), isTrue);
   });
 }

@@ -28,7 +28,6 @@ class GetStartedScreen extends StatefulWidget {
 /// • Onboarding completion persistence using SharedPreferences
 /// • Navigation to login screen after onboarding completion
 class _GetStartedScreenState extends State<GetStartedScreen> {
-
   /// Returns platform-specific onboarding image asset path.
   ///
   /// Uses iOS-specific images when running on iOS devices,
@@ -161,7 +160,7 @@ class _GetStartedScreenState extends State<GetStartedScreen> {
                                 style: TextStyle(
                                   fontSize: 16,
                                   color: theme.textTheme.bodyMedium?.color
-                                      ?.withOpacity(0.7),
+                                      ?.withValues(alpha: 0.7),
                                 ),
                               ),
                             ),
@@ -180,7 +179,7 @@ class _GetStartedScreenState extends State<GetStartedScreen> {
               position: currentIndex.toDouble(),
               decorator: DotsDecorator(
                 activeColor: AppStyle.primaryColor,
-                color: AppStyle.primaryColor.withOpacity(0.3),
+                color: AppStyle.primaryColor.withValues(alpha: 0.3),
                 size: const Size.square(8.0),
                 activeSize: const Size(24.0, 8.0),
                 activeShape: RoundedRectangleBorder(

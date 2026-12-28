@@ -1,10 +1,9 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/cupertino.dart';
-import 'package:dropdown_search/dropdown_search.dart';
-import 'package:loading_animation_widget/loading_animation_widget.dart';
-import '../../../../../../globals.dart';
+import 'package:hugeicons/hugeicons.dart';
 
+import '../../../../../../shared/widgets/edit_dropdown_field.dart';
 import '../../../models/product.dart';
+import 'mo_dialog_kit.dart';
 
 /// Dialog for adding a new component/product line (stock move) to a Manufacturing Order.
 ///
@@ -13,16 +12,20 @@ import '../../../models/product.dart';
 /// • Input field for "To Consume" quantity (always shown)
 /// • Optional "Produced Quantity" field (shown only when MO is **not** in draft state)
 /// • Validates product selection
-/// • Shows loading indicator during add operation
-/// • Returns data via callback `onAdd(productId, productName, toConsume, quantity)`
+/// • Keeps the Add button loading until `onAdd(productId, productName,
+///   toConsume, quantity)` completes: closed when the line was added, left
+///   open with what was entered when it was not
+///
+/// Laid out as mobo CRM's form dialogs ([MoFormDialog]): a close icon in the
+/// title row instead of a Cancel button.
 class AddProductLineDialog extends StatefulWidget {
   /// List of available products to choose from
   final List<Product> products;
   final bool isDraft;
 
-  /// Callback invoked when user confirms adding the line
-  /// Parameters: (productId, productName, toConsumeQty, producedQty)
-  final Function(int, String, double, double) onAdd;
+  /// Adds the line: (productId, productName, toConsumeQty, producedQty).
+  /// Completes with whether it went through.
+  final Future<bool> Function(int, String, double, double) onAdd;
 
   const AddProductLineDialog({
     super.key,
@@ -36,383 +39,127 @@ class AddProductLineDialog extends StatefulWidget {
 }
 
 class _AddProductLineDialogState extends State<AddProductLineDialog> {
-  // Controllers for quantity inputs
   final TextEditingController qtyToConsumeController = TextEditingController(
     text: '0',
   );
   final TextEditingController qtyController = TextEditingController(text: '0');
   int? selectedMo;
   String? selectedMoName;
-  String errorMessage = '';
+
+  /// The line has been sent and Odoo has not answered yet.
   bool isLoading = false;
+
+  /// Whether the required fields are actually filled: a product picked, and
+  /// a "To Consume" quantity greater than zero — the controller defaults to
+  /// `'0'`, so a plain non-empty check would leave Add enabled even before
+  /// the user touches the field.
+  bool get _canAdd {
+    if (selectedMo == null) return false;
+    final toConsume = double.tryParse(qtyToConsumeController.text.trim());
+    return toConsume != null && toConsume > 0;
+  }
+
+  @override
+  void dispose() {
+    qtyToConsumeController.dispose();
+    qtyController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _add() async {
+    // Re-read here rather than trusting `_canAdd` from when the button was
+    // built: a quick clear-then-tap can empty the fields in between.
+    final productId = selectedMo;
+    if (productId == null || isLoading || !_canAdd) return;
+
+    final toConsume =
+        double.tryParse(qtyToConsumeController.text.trim()) ?? 0.0;
+    final quantity = double.tryParse(qtyController.text.trim()) ?? 0.0;
+    final navigator = Navigator.of(context);
+    setState(() => isLoading = true);
+    final ok = await widget.onAdd(
+      productId,
+      selectedMoName ?? 'Unnamed',
+      toConsume,
+      quantity,
+    );
+    if (!mounted) return;
+    if (ok) {
+      navigator.pop();
+    } else {
+      setState(() => isLoading = false);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    return AlertDialog(
-      backgroundColor: isDark ? Colors.grey[800] : Colors.white,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-      title: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Expanded(
-            child: Text(
-              'Add Product Line',
-              style: TextStyle(
-                fontWeight: FontWeight.bold,
-                fontSize: 18,
-                color: isDark ? Colors.white : Colors.black,
-              ),
-            ),
-          ),
-        ],
+    return MoFormDialog(
+      title: 'Add Product Line',
+      busy: isLoading,
+      submit: MoboSubmitButton(
+        label: 'Add',
+        loadingLabel: 'Adding...',
+        icon: HugeIcons.strokeRoundedPackageAdd,
+        isLoading: isLoading,
+        isReady: _canAdd,
+        onPressed: _canAdd ? _add : null,
       ),
-      content: SizedBox(
-        // Dynamic height depending on error visibility and draft status
-        height: errorMessage.isNotEmpty
-            ? MediaQuery.of(context).size.height * 0.32
-            : (widget.isDraft
-                  ? MediaQuery.of(context).size.height * 0.20
-                  : MediaQuery.of(context).size.height * 0.25),
-        width: MediaQuery.of(context).size.width * 0.95,
-        child: Stack(
+      child: AbsorbPointer(
+        absorbing: isLoading,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            SingleChildScrollView(
-              child: Column(
-                children: [
-                  Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      SizedBox(height: 10),
+            const MoFormLabel('Product', isRequired: true),
+            EditDropdownField(
+              fieldName: 'Product',
+              idNotNameShow: true,
+              isFieldEdit: true,
+              items: widget.products.map((p) => p.toJson()).toList(),
+              value: selectedMo != null
+                  ? widget.products
+                        .firstWhere(
+                          (element) => element.id == selectedMo,
+                          orElse: () => Product(id: 0, name: ''),
+                        )
+                        .toJson()
+                  : null,
+              onChanged: (value) {
+                setState(() {
+                  selectedMo = value?['id'];
+                  selectedMoName = value?['name'];
+                });
+              },
+            ),
+            const SizedBox(height: 16),
 
-                      // ─── Product Selection ────────────────────────────────────────
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            "Product",
-                            style: TextStyle(
-                              fontWeight: FontWeight.w500,
-                              color: isDark ? Colors.white60 : Colors.black87,
-                            ),
-                          ),
-                          const SizedBox(height: 5),
-                          DropdownSearch<Map<String, dynamic>>(
-                            popupProps: PopupProps.menu(
-                              showSearchBox: true,
-                              searchFieldProps: TextFieldProps(
-                                decoration: InputDecoration(
-                                  hintText: "Search Product",
-                                  hintStyle: TextStyle(
-                                    fontWeight: FontWeight.w500,
-                                    color: isDark ? Colors.white : Colors.black,
-                                  ),
-                                  prefixIcon: Icon(Icons.search),
-                                  border: OutlineInputBorder(),
-                                ),
-                              ),
-                            ),
-                            items: widget.products
-                                .map((p) => p.toJson())
-                                .toList(),
-                            itemAsString: (item) => item?['name'] ?? '',
-                            selectedItem: selectedMo != null
-                                ? widget.products
-                                      .firstWhere(
-                                        (element) => element.id == selectedMo,
-                                        orElse: () => Product(id: 0, name: ''),
-                                      )
-                                      .toJson()
-                                : null,
-
-                            onChanged: (value) {
-                              setState(() {
-                                selectedMo = value?['id'];
-                                selectedMoName = value?['name'];
-                              });
-                            },
-                            dropdownDecoratorProps: DropDownDecoratorProps(
-                              dropdownSearchDecoration: InputDecoration(
-                                contentPadding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                  vertical: 8,
-                                ),
-                                hintText: "Select Product",
-                                hintStyle: TextStyle(
-                                  fontWeight: FontWeight.w500,
-                                  color: isDark
-                                      ? Colors.white60
-                                      : Colors.black87,
-                                ),
-                                prefixIcon: Icon(
-                                  Icons.inventory_2,
-                                  color: isDark
-                                      ? Colors.grey[400]
-                                      : Colors.grey[500],
-                                ),
-                                border: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(8),
-                                ),
-                                enabledBorder: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(8),
-                                  borderSide: BorderSide(
-                                    color: isDark
-                                        ? Colors.white24
-                                        : Colors.transparent,
-                                    width: 1.5,
-                                  ),
-                                ),
-                                focusedBorder: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(8),
-                                  borderSide: BorderSide(
-                                    color: isDark
-                                        ? Colors.white
-                                        : AppStyle.primaryColor,
-                                    width: 2,
-                                  ),
-                                ),
-                              ),
-                            ),
-                            validator: (value) => value == null
-                                ? 'Please select a product'
-                                : null,
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 16),
-
-                      // ─── To Consume Quantity ──────────────────────────────────────
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            "To Consume QTY",
-                            style: TextStyle(
-                              fontWeight: FontWeight.w500,
-                              color: isDark ? Colors.white60 : Colors.black87,
-                            ),
-                          ),
-                          const SizedBox(height: 5),
-                          TextField(
-                            controller: qtyToConsumeController,
-                            decoration: InputDecoration(
-                              contentPadding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 8,
-                              ),
-                              hintText: 'Add Consume QTY',
-                              hintStyle: TextStyle(
-                                fontWeight: FontWeight.w500,
-                                color: isDark ? Colors.white60 : Colors.black87,
-                              ),
-                              prefixIcon: Icon(
-                                Icons.format_list_numbered,
-                                color: isDark
-                                    ? Colors.grey[400]
-                                    : Colors.grey[500],
-                              ),
-                              border: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(8),
-                              ),
-                              enabledBorder: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(8),
-                                borderSide: BorderSide(
-                                  color: isDark
-                                      ? Colors.white24
-                                      : Colors.transparent,
-                                  width: 1.5,
-                                ),
-                              ),
-                              focusedBorder: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(8),
-                                borderSide: BorderSide(
-                                  color: isDark
-                                      ? Colors.white
-                                      : AppStyle.primaryColor,
-                                  width: 2,
-                                ),
-                              ),
-                            ),
-                            keyboardType: TextInputType.number,
-                          ),
-                        ],
-                      ),
-                      if (!widget.isDraft) ...[
-                        const SizedBox(height: 16),
-
-                        // ─── Produced Quantity (only when not draft) ──────────────────
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              "Quantity",
-                              style: TextStyle(
-                                fontWeight: FontWeight.w500,
-                                color: isDark ? Colors.white60 : Colors.black87,
-                              ),
-                            ),
-                            const SizedBox(height: 5),
-                            TextField(
-                              controller: qtyController,
-                              decoration: InputDecoration(
-                                contentPadding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                  vertical: 8,
-                                ),
-                                hintText: 'Quantity',
-                                hintStyle: TextStyle(
-                                  fontWeight: FontWeight.w500,
-                                  color: isDark
-                                      ? Colors.white60
-                                      : Colors.black87,
-                                ),
-                                prefixIcon: Icon(
-                                  Icons.format_list_numbered,
-                                  color: isDark
-                                      ? Colors.grey[400]
-                                      : Colors.grey[500],
-                                ),
-                                border: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(8),
-                                ),
-                                enabledBorder: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(8),
-                                  borderSide: BorderSide(
-                                    color: isDark
-                                        ? Colors.white24
-                                        : Colors.transparent,
-                                    width: 1.5,
-                                  ),
-                                ),
-                                focusedBorder: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(8),
-                                  borderSide: BorderSide(
-                                    color: isDark
-                                        ? Colors.white
-                                        : AppStyle.primaryColor,
-                                    width: 2,
-                                  ),
-                                ),
-                              ),
-                              keyboardType: TextInputType.number,
-                            ),
-                          ],
-                        ),
-                      ],
-                      const SizedBox(height: 16),
-
-                      // Error message display
-                      if (errorMessage.isNotEmpty)
-                        Text(
-                          errorMessage,
-                          style: const TextStyle(
-                            color: Colors.red,
-                            fontWeight: FontWeight.bold,
-                            fontSize: 16,
-                          ),
-                        ),
-                    ],
-                  ),
-                ],
+            const MoFormLabel('To Consume Qty', isRequired: true),
+            TextField(
+              controller: qtyToConsumeController,
+              onChanged: (_) => setState(() {}),
+              style: moFieldTextStyle(context),
+              decoration: moFieldDecoration(context, hint: 'To Consume Qty'),
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
               ),
             ),
 
-            // Loading overlay
-            if (isLoading)
-              Container(
-                alignment: Alignment.center,
-                padding: const EdgeInsets.all(16),
-                child: LoadingAnimationWidget.fourRotatingDots(
-                  color: isDark ? Colors.white : AppStyle.primaryColor,
-                  size: 50,
+            // The quantity consumed so far, once the order is under way.
+            if (!widget.isDraft) ...[
+              const SizedBox(height: 16),
+              const MoFormLabel('Quantity'),
+              TextField(
+                controller: qtyController,
+                style: moFieldTextStyle(context),
+                decoration: moFieldDecoration(context, hint: 'Quantity'),
+                keyboardType: const TextInputType.numberWithOptions(
+                  decimal: true,
                 ),
               ),
+            ],
           ],
         ),
       ),
-
-      actions: [
-        Row(
-          children: [
-            // Cancel button
-            Expanded(
-              child: OutlinedButton(
-                onPressed: () {
-                  Navigator.pop(context);
-                },
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: isDark ? Colors.white : Colors.black87,
-                  backgroundColor: isDark ? Colors.grey[800] : Colors.white,
-                  side: BorderSide(
-                    color: isDark ? Colors.white : AppStyle.primaryColor,
-                  ),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(8.0),
-                  ),
-                ),
-                child: Text(
-                  "Cancel",
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    color: isDark ? Colors.white : AppStyle.primaryColor,
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(width: 10),
-
-            // Add button
-            Expanded(
-              child: ElevatedButton.icon(
-                onPressed: () async {
-                  final enteredToConsumeQty =
-                      double.tryParse(qtyToConsumeController.text.trim()) ??
-                      0.0;
-                  final enteredQty =
-                      double.tryParse(qtyController.text.trim()) ?? 0.0;
-                  if (selectedMo == null) {
-                    setState(() {
-                      errorMessage = "Please select a product.";
-                    });
-                    return;
-                  }
-                  setState(() {
-                    isLoading = true;
-                    errorMessage = '';
-                  });
-                  widget.onAdd(
-                    selectedMo!,
-                    selectedMoName ?? 'Unnamed',
-                    enteredToConsumeQty,
-                    enteredQty,
-                  );
-                  if (context.mounted) {
-                    Navigator.of(context).pop();
-                  }
-                  setState(() {
-                    isLoading = false;
-                  });
-                },
-                label: Text(
-                  'Add',
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    color: isDark ? Colors.black : Colors.white,
-                  ),
-                ),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: isDark
-                      ? Colors.white
-                      : AppStyle.primaryColor,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(8.0),
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ],
     );
   }
 }

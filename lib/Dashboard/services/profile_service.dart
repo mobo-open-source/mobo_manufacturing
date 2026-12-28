@@ -1,7 +1,9 @@
+import 'package:flutter/foundation.dart';
 import 'package:odoo_rpc/odoo_rpc.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/company/session/company_session_manager.dart';
+import '../../shared/utils/odoo_fields.dart';
 import '../models/profile.dart';
 
 /// Service class responsible for handling user profile related API operations.
@@ -25,9 +27,47 @@ class ProfileService {
     if (session == null) throw Exception("No active session");
   }
 
+  /// Which mobile field `res.users` exposes on this server, or null when it has
+  /// none.
+  ///
+  /// `res.users` has no mobile column of its own: below Odoo 19 it is the
+  /// inherited `res.partner.mobile`, Odoo 19 merged that into `phone`, and
+  /// `mobile_phone` exists only when `hr` is installed (mrp does not depend on
+  /// it). Naming a field the server lacks makes `search_read` raise "Invalid
+  /// field", which [loadProfile] turns into an empty profile — so the server
+  /// is asked rather than guessed from the version number.
+  Future<String?> _resolveMobileField() async {
+    if (await OdooFields.has('res.users', 'mobile')) return 'mobile';
+    if (await OdooFields.has('res.users', 'mobile_phone')) {
+      return 'mobile_phone';
+    }
+    return null;
+  }
+
+  /// `res.users` fields the header profile reads; [mobileField] comes from
+  /// [_resolveMobileField].
+  @visibleForTesting
+  static List<String> profileFields({String? mobileField}) => [
+    'id',
+    'name',
+    'phone',
+    'email',
+    'contact_address',
+    'company_id',
+    'street',
+    'street2',
+    'state_id',
+    'country_id',
+    'image_1920',
+    'website',
+    'function',
+    if (mobileField != null) mobileField,
+  ];
+
   /// Loads the logged-in user's profile details from the server.
   ///
-  /// Determines the correct mobile field based on server version.
+  /// Reads whichever mobile field the server defines (see
+  /// [_resolveMobileField]).
   ///
   /// Returns:
   /// - List of [Profile] objects if successful
@@ -40,29 +80,7 @@ class ProfileService {
       if (_client == null) {
         await initializeClient();
       }
-      int version = prefs.getInt('version') ?? 0;
-      String mobile;
-      if (version < 18) {
-        mobile = 'mobile';
-      } else {
-        mobile = 'mobile_phone';
-      }
-      final details = [
-        'id',
-        'name',
-        'phone',
-        'email',
-        'contact_address',
-        'company_id',
-        'street',
-        'street2',
-        'state_id',
-        'country_id',
-        'image_1920',
-        'website',
-        'function',
-        mobile,
-      ];
+      final details = profileFields(mobileField: await _resolveMobileField());
       final response = await CompanySessionManager.callKwWithCompany({
         'model': 'res.users',
         'method': 'search_read',
@@ -130,7 +148,6 @@ class ProfileService {
       return false;
     }
   }
-
 
   /// Fetches the list of countries from the server.
   ///
