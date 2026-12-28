@@ -23,92 +23,91 @@ class AppointmentBottomSheet extends StatelessWidget {
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
-    return Padding(
-      padding: const EdgeInsets.all(16.0),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // Drag handle
-          Center(
-            child: Container(
-              height: 5,
-              width: 50,
-              margin: const EdgeInsets.only(bottom: 12),
-              decoration: BoxDecoration(
-                color: Colors.grey[400],
-                borderRadius: BorderRadius.circular(10),
-              ),
-            ),
-          ),
-
-          // Title (MO name/reference)
-          Text(
-            appointment.subject ?? 'MO Details',
-            style: TextStyle(
-              fontWeight: FontWeight.bold,
-              fontSize: 20,
-              color: isDark ? Colors.white : Colors.black,
-            ),
-          ),
-          const SizedBox(height: 12),
-
-          // Key information rows
-          _buildInfoRow(
-            context,
-            "Date",
-            DateFormat('dd/MM/yyyy hh:mm').format(appointment.startTime),
-          ),
-          _buildInfoRow(
-            context,
-            "Responsible",
-            item['user_id'] is List ? item['user_id'][1] ?? 'N/A' : 'N/A',
-          ),
-          _buildInfoRow(
-            context,
-            "Product",
-            item['product_id'] is List ? item['product_id'][1] ?? 'N/A' : 'N/A',
-          ),
-          _buildInfoRow(
-            context,
-            "Qty",
-            item['product_qty']?.toString() ?? 'N/A',
-          ),
-          const SizedBox(height: 16),
-
-          // Edit action button
-          Row(
-            children: [
-              Expanded(
-                child: ElevatedButton.icon(
-                  onPressed: onEdit,
-                  label: const Text(
-                    "Edit Manufacturing Order",
-                    style: TextStyle(
-                      fontWeight: FontWeight.w600,
-                      fontSize: 16,
-                    ),
-                  ),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: isDark
-                        ? Colors.white
-                        : AppStyle.primaryColor,
-                    foregroundColor: isDark
-                        ? Colors.black
-                        : Colors.white,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    padding: const EdgeInsets.symmetric(
-                      vertical: 14,
-                    ),
-                    elevation: 0,
-                  ),
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.all(16.0),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // Drag handle
+            Center(
+              child: Container(
+                height: 5,
+                width: 50,
+                margin: const EdgeInsets.only(bottom: 12),
+                decoration: BoxDecoration(
+                  color: Colors.grey[400],
+                  borderRadius: BorderRadius.circular(10),
                 ),
               ),
-            ],
-          ),
-        ],
+            ),
+
+            // Title (MO name/reference)
+            Text(
+              appointment.subject ?? 'MO Details',
+              style: TextStyle(
+                fontWeight: FontWeight.bold,
+                fontSize: 20,
+                color: isDark ? Colors.white : Colors.black,
+              ),
+            ),
+            const SizedBox(height: 12),
+
+            // Key information rows
+            _buildInfoRow(
+              context,
+              "Date",
+              DateFormat('dd/MM/yyyy hh:mm').format(appointment.startTime),
+            ),
+            _buildInfoRow(
+              context,
+              "Responsible",
+              item['user_id'] is List ? item['user_id'][1] ?? 'N/A' : 'N/A',
+            ),
+            _buildInfoRow(
+              context,
+              "Product",
+              item['product_id'] is List
+                  ? item['product_id'][1] ?? 'N/A'
+                  : 'N/A',
+            ),
+            _buildInfoRow(
+              context,
+              "Qty",
+              item['product_qty']?.toString() ?? 'N/A',
+            ),
+            const SizedBox(height: 16),
+
+            // Edit action button
+            Row(
+              children: [
+                Expanded(
+                  child: ElevatedButton.icon(
+                    onPressed: onEdit,
+                    label: const Text(
+                      "View Manufacturing Order",
+                      style: TextStyle(
+                        fontWeight: FontWeight.w600,
+                        fontSize: 16,
+                      ),
+                    ),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: AppStyle.primaryColor,
+                      foregroundColor: Colors.white,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      padding: const EdgeInsets.symmetric(vertical: 14),
+                      elevation: 0,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }

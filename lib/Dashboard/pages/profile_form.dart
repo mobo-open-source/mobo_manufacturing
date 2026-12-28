@@ -1,476 +1,366 @@
 import 'dart:convert';
-import 'dart:typed_data';
-import 'dart:io';
 
-import 'package:dropdown_search/dropdown_search.dart';
-import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:hugeicons/hugeicons.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:loading_animation_widget/loading_animation_widget.dart';
-import 'package:shared_preferences/shared_preferences.dart';
-import 'package:shimmer/shimmer.dart';
-import '../../core/company/session/company_session_manager.dart';
-import '../../globals.dart';
-import '../models/profile.dart';
-import '../services/profile_service.dart';
-import '../../shared/widgets/snackbar.dart';
+import 'package:provider/provider.dart';
 
-/// Full-screen form for viewing and editing the current user's profile.
+import '../../core/colors/app_colors.dart';
+import '../../shared/utils/image_utils.dart';
+import '../../shared/utils/odoo_error.dart';
+import '../../shared/utils/timezone_mismatch.dart';
+import '../../shared/widgets/confirmation_dialog_widget.dart';
+import '../../shared/widgets/empty_lottie.dart';
+import '../../shared/widgets/error_lottie.dart';
+import '../../shared/widgets/profile_image.dart';
+import '../../shared/widgets/snackbar.dart';
+import '../providers/profile_provider.dart';
+import '../widgets/edit_address_widget.dart';
+import '../widgets/profile_field.dart';
+import '../widgets/profile_shimmer.dart';
+import '../../shared/widgets/safe_scaffold.dart';
+
+/// Full-screen view for the current user's profile.
 ///
-/// Features:
-/// - Display current profile data (name, email, phone, address, job title, etc.)
-/// - Edit mode (toggle via "Edit" button — admin only)
-/// - Profile picture upload from gallery or camera
-/// - Address editing popup with country/state dropdowns
-/// - Real-time save with success/error feedback
-/// - Shimmer loading state + admin permission check
+/// Displays and manages:
+/// - Personal details (name, email, phone, mobile, website, job title)
+/// - Company (read-only) and Related Company
+/// - The profile photo
+/// - The address
 ///
-/// Only users with `base.group_system` (admin) can edit fields.
-class ProfileFormPage extends StatefulWidget {
-  /// Callback to refresh parent screen profile data after changes
+/// A single [ProfileProvider] (Provider/ChangeNotifier) owns the fetch/edit/save
+/// lifecycle and the per-server discovery of which fields exist, while this
+/// widget only lays the rows out. Every user can edit their own profile, as in
+/// Odoo's own preferences; what a user may change is decided by the server,
+/// which refuses a write the user has no right to.
+class ProfileFormPage extends StatelessWidget {
+  /// Callback to refresh parent screen profile data after changes.
   final Future<void> Function()? refreshProfile;
 
   const ProfileFormPage({super.key, this.refreshProfile});
 
   @override
-  State<ProfileFormPage> createState() => _ProfileFormPageState();
+  Widget build(BuildContext context) {
+    return ChangeNotifierProvider<ProfileProvider>(
+      create: (_) => ProfileProvider()..initialize(),
+      child: _ProfileFormView(refreshProfile: refreshProfile),
+    );
+  }
 }
 
-class _ProfileFormPageState extends State<ProfileFormPage> {
-  List<Profile> profiles = [];
-  Uint8List? profileImageBytes;
-  String? base64Image;
-  File? _pickedImageFile;
+class _ProfileFormView extends StatefulWidget {
+  final Future<void> Function()? refreshProfile;
 
+  const _ProfileFormView({this.refreshProfile});
+
+  @override
+  State<_ProfileFormView> createState() => _ProfileFormViewState();
+}
+
+class _ProfileFormViewState extends State<_ProfileFormView> {
   final _nameController = TextEditingController();
   final _emailController = TextEditingController();
   final _phoneController = TextEditingController();
-  final _addressController = TextEditingController();
-  final _companyController = TextEditingController();
   final _mobileController = TextEditingController();
   final _websiteController = TextEditingController();
   final _jobTitleController = TextEditingController();
-  List<Map<String, dynamic>> states = [];
-  List<Map<String, dynamic>> countries = [];
-  final _picker = ImagePicker();
-  bool isEdited = false;
   final _street1Controller = TextEditingController();
   final _street2Controller = TextEditingController();
-  int? selectedStateId;
-  Map<String, dynamic>? selectedState;
-  int? selectedCountryId;
-  Map<String, dynamic>? selectedCountry;
-  bool isLoading = true;
-  bool isSaving = false;
-  bool isAdmin = false;
+  final _cityController = TextEditingController();
+  final _zipController = TextEditingController();
+
+  late final ProfileProvider _provider;
+  bool _isEditing = false;
+
+  /// A photo picked in this edit session. Held until Save, then written
+  /// together with the text changes.
+  Uint8List? _pickedImage;
 
   @override
   void initState() {
     super.initState();
-    canManageSkills();
-    loadProfile();
-  }
-
-  /// Parses major version number from server version string (e.g. "16.0" → 16)
-  int parseMajorVersion(String serverVersion) {
-    final match = RegExp(r'\d+').firstMatch(serverVersion);
-    if (match != null) {
-      return int.tryParse(match.group(0)!) ?? 0;
-    }
-    return 0;
-  }
-
-  /// Checks if current user is admin (has `base.group_system`) to enable editing.
-  ///
-  /// Uses different `has_group` call format based on Odoo server version.
-  Future<void> canManageSkills() async {
-    final prefs = await SharedPreferences.getInstance();
-    final String version = prefs.getString('serverVersion') ?? '0';
-    final int userId = prefs.getInt('userId') ?? 0;
-    final int majorVersion = parseMajorVersion(version);
-
-    Future<bool> hasGroup(String groupExtId) async {
-      if (majorVersion >= 18) {
-        return await CompanySessionManager.callKwWithCompany({
-              'model': 'res.users',
-              'method': 'has_group',
-              'args': [userId, groupExtId],
-              'kwargs': {},
-            }) ==
-            true;
-      } else {
-        return await CompanySessionManager.callKwWithCompany({
-              'model': 'res.users',
-              'method': 'has_group',
-              'args': [groupExtId],
-              'kwargs': {},
-            }) ==
-            true;
-      }
-    }
-
-    final admin = await hasGroup('base.group_system');
-
-    setState(() {
-      isAdmin = admin;
-    });
-  }
-
-  /// Loads current user profile, countries, and states from backend.
-  ///
-  /// Populates form fields and profile image if available.
-  Future<void> loadProfile() async {
-    final profileService = ProfileService();
-    await profileService.initializeClient();
-    profiles = await profileService.loadProfile();
-
-    countries = await profileService.fetchCountries();
-    states = await profileService.fetchStates();
-    if (profiles.isNotEmpty) {
-      final profile = profiles.first;
-      _nameController.text = profile.name;
-      _emailController.text = profile.mail;
-      _phoneController.text = profile.phone;
-      _addressController.text = profile.address;
-      _companyController.text = profile.company;
-      _mobileController.text = profile.mobile;
-      _websiteController.text = profile.website;
-      _jobTitleController.text = profile.jobTitle;
-      _street1Controller.text = profile.street;
-      _street2Controller.text = profile.street2;
-      selectedState = {'id': profile.stateId, 'name': profile.state};
-
-      selectedCountry = {'id': profile.countryId, 'name': profile.country};
-
-      if (profile.image.isNotEmpty) {
-        setState(() {
-          profileImageBytes = base64Decode(profile.image);
-        });
-        base64Image = profile.image;
-      }
-    }
-    setState(() {
-      isLoading = false;
-    });
-  }
-
-  /// Opens image picker (gallery/camera) and uploads new avatar.
-  Future<void> _pickImage() async {
-    final profileService = ProfileService();
-    await profileService.initializeClient();
-    final XFile? image = await _picker.pickImage(source: ImageSource.gallery);
-    if (image != null) {
-      final bytes = await File(image.path).readAsBytes();
-      final base64String = base64Encode(bytes);
-      setState(() {
-        profileImageBytes = bytes;
-        base64Image = base64String;
-        isEdited = true;
-      });
-      await profileService.updateUserProfile({'image_1920': base64String});
-    }
-  }
-
-  /// Saves all editable profile fields to backend.
-  Future<void> _saveProfile() async {
-    setState(() {
-      isSaving = true;
-    });
-    final prefs = await SharedPreferences.getInstance();
-    int version = prefs.getInt('version') ?? 0;
-
-    final profileService = ProfileService();
-    await profileService.initializeClient();
-    final updateData = {
-      'name': _nameController.text.trim(),
-      'email': _emailController.text.trim(),
-      'phone': _phoneController.text.trim(),
-      'contact_address': _addressController.text.trim(),
-      'image_1920': base64Image ?? _pickedImageFile ?? "",
-      if (version < 18) 'mobile': _mobileController.text.trim(),
-      if (version >= 18) 'mobile_phone': _mobileController.text.trim(),
-    };
-
-    final success = await profileService.updateUserProfile(updateData);
-    if (success) {
-      setState(() {
-        isEdited = false;
-        isSaving = false;
-      });
-
-      CustomSnackbar.showSuccess(context, 'Profile saved successfully');
-    } else {
-      setState(() {
-        isEdited = false;
-        isSaving = false;
-      });
-      CustomSnackbar.showError(context, 'Failed to save profile');
-    }
-    setState(() {
-      isEdited = false;
-      isSaving = false;
-    });
+    _provider = context.read<ProfileProvider>();
+    _provider.addListener(_onProviderChanged);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _onProviderChanged());
   }
 
   @override
   void dispose() {
+    _provider.removeListener(_onProviderChanged);
     _nameController.dispose();
     _emailController.dispose();
     _phoneController.dispose();
-    _addressController.dispose();
-    _companyController.dispose();
+    _mobileController.dispose();
+    _websiteController.dispose();
+    _jobTitleController.dispose();
+    _street1Controller.dispose();
+    _street2Controller.dispose();
+    _cityController.dispose();
+    _zipController.dispose();
     super.dispose();
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final isDark = theme.brightness == Brightness.dark;
-
-    return WillPopScope(
-      onWillPop: () async {
-        await widget.refreshProfile?.call();
-        return true;
-      },
-      child: Scaffold(
-        backgroundColor: isDark ? Colors.grey[900] : Colors.grey[50],
-        appBar: AppBar(
-          backgroundColor: isDark ? Colors.grey[900] : Colors.grey[50],
-          elevation: 0,
-          title: Text(
-            'Profile Details',
-            style: TextStyle(
-              fontWeight: FontWeight.bold,
-              color: isDark ? Colors.white : Colors.black,
-            ),
-          ),
-          leading: IconButton(
-            icon: Icon(
-              HugeIcons.strokeRoundedArrowLeft01,
-              color: isDark ? Colors.white : Colors.black,
-              size: 28,
-            ),
-            onPressed: () {
-              Navigator.of(context).pop();
-              if (widget.refreshProfile != null) widget.refreshProfile!();
-            },
-          ),
-          actions: [
-            if (isAdmin) ...[
-              if (isEdited == false)
-                TextButton(
-                  onPressed: () {
-                    setState(() => isEdited = true);
-                  },
-                  child: Text(
-                    "Edit",
-                    style: TextStyle(
-                      color: theme.colorScheme.onBackground,
-                      fontWeight: FontWeight.w500,
-                      fontSize: 17,
-                    ),
-                  ),
-                )
-              else ...[
-                Row(
-                  children: [
-                    TextButton(
-                      onPressed: () {
-                        setState(() => isEdited = false);
-                      },
-                      child: Text(
-                        "cancel",
-                        style: TextStyle(
-                          color: theme.colorScheme.onSurface.withOpacity(0.6),
-                          fontWeight: FontWeight.w500,
-                          fontSize: 17,
-                        ),
-                      ),
-                    ),
-                    TextButton(
-                      onPressed: isEdited ? _saveProfile : null,
-                      child: Text(
-                        "Save",
-                        style: TextStyle(
-                          color: theme.colorScheme.onBackground,
-                          fontWeight: FontWeight.w500,
-                          fontSize: 17,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ],
-          ],
-        ),
-        body: isLoading
-            ? _buildShimmerLoading()
-            : Stack(
-                children: [
-                  SingleChildScrollView(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 12,
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Center(
-                          child: GestureDetector(
-                            onTap: isEdited ? _pickImage : null,
-                            child: Stack(
-                              alignment: Alignment.bottomRight,
-                              children: [
-                                CircleAvatar(
-                                  radius: 50,
-                                  backgroundImage: _pickedImageFile != null
-                                      ? FileImage(_pickedImageFile!)
-                                      : (profileImageBytes != null
-                                            ? MemoryImage(profileImageBytes!)
-                                            : null),
-                                  child:
-                                      _pickedImageFile == null &&
-                                          profileImageBytes == null
-                                      ? Icon(
-                                          Icons.person,
-                                          size: 50,
-                                          color: Colors.grey,
-                                        )
-                                      : null,
-                                ),
-                                if (isEdited)
-                                  Positioned(
-                                    child: InkWell(
-                                      onTap: _showImageSourceActionSheet,
-                                      borderRadius: BorderRadius.circular(20),
-                                      child: Container(
-                                        width: 36,
-                                        height: 36,
-                                        decoration: BoxDecoration(
-                                          color: AppStyle.primaryColor,
-                                          shape: BoxShape.circle,
-                                          border: Border.all(
-                                            color: isDark
-                                                ? Colors.grey[900]!
-                                                : Colors.white,
-                                            width: 3,
-                                          ),
-                                          boxShadow: [
-                                            BoxShadow(
-                                              color: Colors.black.withOpacity(
-                                                0.2,
-                                              ),
-                                              blurRadius: 8,
-                                              offset: const Offset(0, 2),
-                                            ),
-                                          ],
-                                        ),
-                                        child: const Icon(
-                                          HugeIcons.strokeRoundedCamera02,
-                                          color: Colors.white,
-                                          size: 18,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ),
-                        ),
-
-                        const SizedBox(height: 20),
-                        Text(
-                          "Personal Information",
-                          style: TextStyle(
-                            fontSize: 16,
-                            color: isDark ? Colors.white : Colors.black,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        const SizedBox(height: 16),
-                        _buildInfoField(
-                          Icons.person_outline,
-                          "Full Name",
-                          _nameController,
-                        ),
-                        const SizedBox(height: 8),
-                        _buildInfoField(
-                          Icons.email_outlined,
-                          "Email",
-                          _emailController,
-                        ),
-                        const SizedBox(height: 8),
-
-                        _buildInfoField(
-                          Icons.phone_outlined,
-                          "Phone",
-                          _phoneController,
-                        ),
-                        const SizedBox(height: 8),
-
-                        _buildInfoField(
-                          Icons.phone_android_outlined,
-                          "Mobile",
-                          _mobileController,
-                        ),
-                        const SizedBox(height: 8),
-                        _buildInfoField(
-                          Icons.language_outlined,
-                          "Website",
-                          _websiteController,
-                          editable: false,
-                        ),
-                        const SizedBox(height: 8),
-
-                        _buildInfoField(
-                          Icons.work_outline,
-                          "Job Title",
-                          _jobTitleController,
-                          editable: false,
-                        ),
-                        const SizedBox(height: 8),
-                        _buildReadOnlyTextField(
-                          Icons.apartment_outlined,
-                          "Company",
-                          _companyController,
-                        ),
-                        const SizedBox(height: 8),
-                        _buildEditableDetailField(
-                          Icons.home,
-                          'Address',
-                          _addressController,
-                          onEdit: () => _showEditPopup(),
-                        ),
-                      ],
-                    ),
-                  ),
-                  if (isSaving)
-                    Positioned.fill(
-                      child: Center(
-                        child: LoadingAnimationWidget.fourRotatingDots(
-                          color: isDark ? Colors.white : AppStyle.primaryColor,
-                          size: 50,
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-      ),
-    );
+  /// Keeps the edit controllers in step with what the server last returned.
+  ///
+  /// Runs from the provider's own notification, not from a build, so changing
+  /// the controllers can never trigger a rebuild while the tree is building.
+  /// Skipped while editing so a background refresh cannot overwrite typing.
+  void _onProviderChanged() {
+    if (!mounted || _isEditing) return;
+    final data = _provider.userData;
+    if (data != null) _seedControllers(data);
   }
 
-  /// Shows bottom sheet to choose image source (camera / gallery)
+  // ------------------------------------------------------------- validation
+
+  String? _nameError(String value) =>
+      value.trim().isEmpty ? 'Name is required' : null;
+
+  String? _emailError(String value) {
+    final v = value.trim();
+    if (v.isEmpty) return 'Email is required';
+    return RegExp(r'^[\w-\.]+@([\w-]+\.)+[\w-]{2,4}$').hasMatch(v)
+        ? null
+        : 'Please enter a valid email address';
+  }
+
+  String? _websiteError(String value) {
+    final v = value.trim();
+    if (v.isEmpty) return null;
+    return RegExp(
+          r'^(https?:\/\/)?(www\.)?[a-zA-Z0-9-]+(\.[a-zA-Z]{2,})+(\/.*)?$',
+        ).hasMatch(v)
+        ? null
+        : 'Please enter a valid website URL';
+  }
+
+  /// Phone/Mobile get real format checking (digits, spaces and `+ ( ) -`,
+  /// 7–15 digits) rather than only a numeric keyboard.
+  String? _phoneError(String value, String label) {
+    final v = value.trim();
+    if (v.isEmpty) return null;
+    if (!RegExp(r'^[0-9+\-\s()]+$').hasMatch(v)) {
+      return 'Only digits, spaces and + - ( ) are allowed';
+    }
+    final digitCount = v.replaceAll(RegExp(r'[^0-9]'), '').length;
+    if (digitCount < 7 || digitCount > 15) {
+      return 'Enter a valid $label number';
+    }
+    return null;
+  }
+
+  String? _errorFor(String field, String value) => switch (field) {
+    'name' => _nameError(value),
+    'email' => _emailError(value),
+    'website' => _websiteError(value),
+    'phone' => _phoneError(value, 'phone'),
+    'mobile' => _phoneError(value, 'mobile'),
+    _ => null,
+  };
+
+  // ---------------------------------------------------------------- changes
+
+  /// The text-editable rows currently on screen, keyed by Odoo field name.
+  /// Filtered by availability, so a field this server does not define is
+  /// neither diffed for unsaved changes nor sent on save.
+  Map<String, TextEditingController> get _editableFields =>
+      <String, TextEditingController>{
+        'name': _nameController,
+        'email': _emailController,
+        'phone': _phoneController,
+        'mobile': _mobileController,
+        'website': _websiteController,
+        'function': _jobTitleController,
+      }..removeWhere((field, _) => !_provider.isProfileFieldAvailable(field));
+
+  /// The text fields that differ from the loaded profile, by Odoo field name.
+  Map<String, dynamic> _changedText(Map<String, dynamic> userData) {
+    final changes = <String, dynamic>{};
+    _editableFields.forEach((field, controller) {
+      final value = controller.text.trim();
+      if (value != _provider.normalizeForEdit(userData[field])) {
+        changes[field] = value;
+      }
+    });
+    return changes;
+  }
+
+  /// A photo picked this session that differs from the saved one.
+  bool get _imageChanged =>
+      _pickedImage != null && !listEquals(_pickedImage, _provider.userAvatar);
+
+  bool get _hasChanges {
+    final data = _provider.userData;
+    return data != null && (_changedText(data).isNotEmpty || _imageChanged);
+  }
+
+  bool get _fieldsValid => _editableFields.entries.every(
+    (e) => _errorFor(e.key, e.value.text) == null,
+  );
+
+  /// Save is offered only once something differs from the loaded profile and
+  /// every field passes its validator.
+  bool get _canSave => _hasChanges && _fieldsValid;
+
+  void _seedControllers(Map<String, dynamic> userData) {
+    String text(String field) => _provider.normalizeForEdit(userData[field]);
+    _nameController.text = text('name');
+    _emailController.text = text('email');
+    _phoneController.text = text('phone');
+    _mobileController.text = text('mobile');
+    _websiteController.text = text('website');
+    _jobTitleController.text = text('function');
+  }
+
+  void _startEditing() {
+    final data = _provider.userData;
+    if (data != null) _seedControllers(data);
+    setState(() => _isEditing = true);
+  }
+
+  void _cancelEdit() {
+    final data = _provider.userData;
+    if (data != null) _seedControllers(data);
+    setState(() {
+      _pickedImage = null;
+      _isEditing = false;
+    });
+  }
+
+  Future<void> _save() async {
+    final data = _provider.userData;
+    if (data == null) return;
+    final changes = _changedText(data);
+    if (_imageChanged) changes['image_1920'] = base64Encode(_pickedImage!);
+    if (changes.isEmpty) {
+      _cancelEdit();
+      return;
+    }
+
+    final ok = await _runWrite(
+      'Saving Changes',
+      () => _provider.saveProfileEdits(changes),
+      success: 'Profile updated successfully',
+      failure: 'Failed to save changes',
+    );
+    if (!mounted || !ok) return;
+    // On failure the screen stays in edit mode, so what was typed survives
+    // for a retry.
+    setState(() {
+      _pickedImage = null;
+      _isEditing = false;
+    });
+    final fresh = _provider.userData;
+    if (fresh != null) _seedControllers(fresh);
+  }
+
+  Future<void> _handleBack() async {
+    final navigator = Navigator.of(context);
+    if (_isEditing && _hasChanges) {
+      final shouldLeave = await ConfirmationDialogWidget.show(
+        context: context,
+        title: 'Discard Changes?',
+        subTitle: 'You have unsaved changes. Do you want to discard them?',
+        negativeButtonText: 'Keep Editing',
+        positiveButtonText: 'Discard',
+      );
+      if (shouldLeave != true) return;
+    }
+    await widget.refreshProfile?.call();
+    navigator.pop();
+  }
+
+  /// Runs a profile write behind the blocking "Saving..." dialog, then reports
+  /// the outcome. Returns whether it succeeded.
+  Future<bool> _runWrite(
+    String label,
+    Future<void> Function() action, {
+    required String success,
+    required String failure,
+  }) async {
+    showProfileLoadingDialog(context, label);
+    String? error;
+    try {
+      await action();
+    } catch (e) {
+      error = odooErrorMessage(e, fallback: failure);
+    }
+    if (!mounted) return error == null;
+    Navigator.of(context, rootNavigator: true).pop();
+    if (error == null) {
+      HapticFeedback.mediumImpact();
+      CustomSnackbar.showSuccess(context, success);
+    } else {
+      HapticFeedback.vibrate();
+      CustomSnackbar.showError(context, error);
+    }
+    return error == null;
+  }
+
+  // ---------------------------------------------------------------- dialogs
+
+  Future<void> _pickImage(ImageSource source) async {
+    try {
+      final file = await ImagePicker().pickImage(
+        source: source,
+        imageQuality: 80,
+        maxWidth: 600,
+      );
+      if (file == null) return;
+      final bytes = await file.readAsBytes();
+      if (!mounted) return;
+      setState(() => _pickedImage = bytes);
+    } catch (_) {
+      if (mounted) CustomSnackbar.showError(context, 'Failed to pick image');
+    }
+  }
+
   void _showImageSourceActionSheet() {
+    final parentContext = context;
     final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    Widget option(
+      BuildContext sheetContext,
+      IconData icon,
+      String label,
+      ImageSource source,
+    ) {
+      return InkWell(
+        onTap: () {
+          Navigator.pop(sheetContext);
+          _pickImage(source);
+        },
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+          child: Row(
+            children: [
+              HugeIcon(
+                icon: icon,
+                size: 24,
+                color: isDark ? Colors.white70 : Colors.black87,
+              ),
+              const SizedBox(width: 16),
+              Text(
+                label,
+                style: TextStyle(
+                  color: isDark ? Colors.white70 : Colors.black87,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
     showModalBottomSheet(
-      context: context,
+      context: parentContext,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
       ),
-      backgroundColor: Theme.of(context).scaffoldBackgroundColor,
-      builder: (context) => SafeArea(
+      backgroundColor: Theme.of(parentContext).scaffoldBackgroundColor,
+      builder: (sheetContext) => SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -484,68 +374,18 @@ class _ProfileFormPageState extends State<ProfileFormPage> {
                 borderRadius: BorderRadius.circular(2),
               ),
             ),
-            InkWell(
-              onTap: () {
-                Navigator.pop(context);
-                _pickImageFromSource(ImageSource.camera);
-              },
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 20,
-                  vertical: 14,
-                ),
-                child: Row(
-                  children: [
-                    Icon(
-                      HugeIcons.strokeRoundedCamera02,
-                      size: 24,
-                      color: isDark ? Colors.white : Colors.black87,
-                    ),
-                    const SizedBox(width: 16),
-                    Text(
-                      'Take Photo',
-                      style: TextStyle(
-                        fontSize: 16,
-                        color: isDark ? Colors.white70 : Colors.black87,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
+            option(
+              sheetContext,
+              HugeIcons.strokeRoundedCamera02,
+              'Take Photo',
+              ImageSource.camera,
             ),
-            Divider(
-              height: 1,
-              thickness: 1,
-              color: isDark ? Colors.grey[800] : Colors.grey[200],
-            ),
-            InkWell(
-              onTap: () {
-                Navigator.pop(context);
-                _pickImageFromSource(ImageSource.gallery);
-              },
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 20,
-                  vertical: 14,
-                ),
-                child: Row(
-                  children: [
-                    Icon(
-                      HugeIcons.strokeRoundedImageCrop,
-                      size: 24,
-                      color: isDark ? Colors.white : Colors.black87,
-                    ),
-                    const SizedBox(width: 16),
-                    Text(
-                      'Choose from Gallery',
-                      style: TextStyle(
-                        fontSize: 16,
-                        color: isDark ? Colors.white70 : Colors.black87,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
+            const Divider(),
+            option(
+              sheetContext,
+              HugeIcons.strokeRoundedImageCrop,
+              'Choose from Gallery',
+              ImageSource.gallery,
             ),
             const SizedBox(height: 8),
           ],
@@ -554,306 +394,125 @@ class _ProfileFormPageState extends State<ProfileFormPage> {
     );
   }
 
-  /// Picks image from specified source and updates preview + base64
-  Future<void> _pickImageFromSource(ImageSource source) async {
-    try {
-      final picked = await _picker.pickImage(
-        source: source,
-        imageQuality: 80,
-        maxWidth: 600,
-      );
-      if (picked == null || !mounted) return;
+  int? _idOf(dynamic many2one) =>
+      many2one is List && many2one.isNotEmpty ? many2one[0] as int? : null;
 
-      setState(() => _pickedImageFile = File(picked.path));
-      final bytes = await picked.readAsBytes();
-      if (!mounted) return;
+  String? _nameOf(dynamic many2one) =>
+      many2one is List && many2one.length > 1 && many2one[1] != null
+      ? many2one[1].toString()
+      : null;
 
-      setState(() => base64Image = base64Encode(bytes));
+  Future<void> _showEditAddress() async {
+    final data = _provider.userData;
+    if (data == null) return;
 
-      if (mounted) {
-        _showSuccessSnackBar('Image updated successfully');
-      }
-    } catch (e) {
-      if (mounted) {
-        _showErrorSnackBar('Failed to update image: $e');
-      }
-    }
-  }
+    String text(String field) => _provider.normalizeForEdit(data[field]);
+    _street1Controller.text = text('street');
+    _street2Controller.text = text('street2');
+    _cityController.text = text('city');
+    _zipController.text = text('zip');
 
-  void _showSuccessSnackBar(String msg) {
-    CustomSnackbar.showSuccess(context, msg);
-  }
-
-  void _showErrorSnackBar(String msg) {
-    CustomSnackbar.showError(context, msg);
-  }
-
-  /// Builds editable or read-only field based on `isEdited` state
-  Widget _buildInfoField(
-    IconData icon,
-    String label,
-    TextEditingController controller, {
-    bool editable = true,
-  }) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final displayValue = (controller.text.isEmpty)
-        ? "Not set"
-        : controller.text;
-
-    if (isEdited && editable) {
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            label,
-            style: TextStyle(
-              fontFamily: TextStyle(fontWeight: FontWeight.w400).fontFamily,
-              color: isDark ? Colors.white70 : const Color(0xff7F7F7F),
-            ),
-          ),
-          const SizedBox(height: 10),
-          Container(
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(12),
-              color: isDark ? const Color(0xFF2A2A2A) : const Color(0xffF8FAFB),
-              border: Border.all(color: Colors.transparent, width: 1),
-            ),
-            margin: const EdgeInsets.symmetric(vertical: 6),
-            child: TextFormField(
-              controller: controller,
-              decoration: InputDecoration(
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 8,
-                ),
-                errorBorder: InputBorder.none,
-                focusedErrorBorder: InputBorder.none,
-                hintText: controller.text.isEmpty ? 'Enter $label' : null,
-                hintStyle: TextStyle(
-                  fontFamily: TextStyle(fontWeight: FontWeight.w600).fontFamily,
-                  color: isDark ? Colors.grey[500] : Colors.grey[500],
-                  fontStyle: FontStyle.italic,
-                  fontSize: 14,
-                  height: 1.0,
-                ),
-                prefixIcon: Icon(
-                  icon,
-                  color: isDark ? Colors.white70 : const Color(0xff7F7F7F),
-                ),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(8),
-                  borderSide: const BorderSide(
-                    color: Colors.transparent,
-                    width: 1.5,
-                  ),
-                ),
-                focusedBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(8),
-                  borderSide: BorderSide(
-                    color: isDark ? Colors.white : AppStyle.primaryColor,
-                    width: 2,
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ],
-      );
-    } else {
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            label,
-            style: TextStyle(
-              fontFamily: TextStyle(fontWeight: FontWeight.w400).fontFamily,
-              color: isDark ? Colors.white70 : const Color(0xff7F7F7F),
-            ),
-          ),
-          const SizedBox(height: 10),
-          Container(
-            margin: const EdgeInsets.symmetric(vertical: 6),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(12),
-              color: isDark ? const Color(0xFF2A2A2A) : const Color(0xffF8FAFB),
-              border: Border.all(color: Colors.transparent, width: 1),
-            ),
-            child: Row(
-              children: [
-                Icon(
-                  icon,
-                  color: isDark ? Colors.white70 : const Color(0xff7F7F7F),
-                  size: 20,
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Text(
-                    displayValue,
-                    style: TextStyle(
-                      fontSize: 15,
-                      color: displayValue == 'Not set'
-                          ? (isDark ? Colors.grey[500]! : Colors.grey[500]!)
-                          : (isDark ? Colors.white70 : Colors.black),
-                      fontWeight: displayValue == "Not set"
-                          ? FontWeight.w400
-                          : FontWeight.w500,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      );
-    }
-  }
-
-  /// Read-only styled field (used for company, etc.)
-  Widget _buildReadOnlyTextField(
-    IconData icon,
-    String label,
-    TextEditingController controller,
-  ) {
-    final displayValue = (controller.text.isEmpty)
-        ? "Not set"
-        : controller.text;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          label,
-          style: TextStyle(
-            fontWeight: FontWeight.w400,
-            color: isDark ? Colors.white70 : const Color(0xff7F7F7F),
-          ),
+    final address = await showDialog<Map<String, dynamic>>(
+      context: context,
+      barrierDismissible: false,
+      // `showDialog` renders through the Navigator's Overlay, which sits above
+      // this route's own widget tree, so the dialog cannot see the provider
+      // scoped around this screen. Re-providing the same instance here keeps
+      // that scoping local to the profile screen.
+      builder: (_) => ChangeNotifierProvider<ProfileProvider>.value(
+        value: _provider,
+        child: EditAddressWidget(
+          street1Controller: _street1Controller,
+          street2Controller: _street2Controller,
+          cityController: _cityController,
+          zipController: _zipController,
+          initialCountryId: _idOf(data['country_id']),
+          initialStateId: _idOf(data['state_id']),
         ),
-        const SizedBox(height: 10),
-        Container(
-          margin: const EdgeInsets.symmetric(vertical: 6),
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(12),
-            color: isDark ? const Color(0xFF2A2A2A) : const Color(0xffF8FAFB),
-            border: Border.all(color: Colors.transparent, width: 1),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Icon(
-                    icon,
-                    color: isDark ? Colors.white70 : const Color(0xff7F7F7F),
-                    size: 20,
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          displayValue,
-                          style: TextStyle(
-                            fontSize: 15,
-                            color: displayValue == 'Not set'
-                                ? (isDark
-                                      ? Colors.grey[500]!
-                                      : Colors.grey[500]!)
-                                : (isDark
-                                      ? Colors.white70
-                                      : const Color(0xff000000)),
-                            fontWeight: displayValue == "Not set"
-                                ? FontWeight.w400
-                                : FontWeight.w500,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      ],
+      ),
+    );
+    if (address == null || !mounted) return;
+
+    await _runWrite(
+      'Updating Address',
+      () => _provider.updateAddressFields(address),
+      success: 'Address updated successfully',
+      failure: 'Failed to update address',
     );
   }
 
-  /// Address field with edit icon that opens popup
-  Widget _buildEditableDetailField(
-    IconData icon,
-    String label,
-    TextEditingController controller, {
-    required VoidCallback onEdit,
-  }) {
-    final value = controller.text.isNotEmpty
-        ? controller.text
-        : 'Tap to add $label';
+  Future<void> _showRelatedCompanyPicker() async {
+    final data = _provider.userData;
+    if (data == null) return;
+    final picked = await showRelatedCompanyPicker(
+      context,
+      search: _provider.searchCompanies,
+      selectedId: _idOf(data['parent_id']),
+    );
+    if (picked == null || !mounted) return;
+
+    await _runWrite(
+      'Updating Related Company',
+      () => _provider.updateRelatedCompany(picked['id'] as int?),
+      success: 'Related Company updated',
+      failure: 'Failed to update related company',
+    );
+  }
+
+  Future<void> _showTimezonePicker() async {
+    final data = _provider.userData;
+    if (data == null) return;
+    final picked = await showRelatedCompanyPicker(
+      context,
+      search: _provider.searchTimezones,
+      selectedId: _provider.normalizeForEdit(data['tz']),
+      title: 'Select Timezone',
+      searchHint: 'Search timezones...',
+      emptyMessage: 'No timezones found',
+    );
+    final code = picked?['id'];
+    if (code is! String || !mounted) return;
+
+    await _runWrite(
+      'Updating Timezone',
+      () => _provider.updateTimezone(code),
+      success: 'Timezone updated',
+      failure: 'Failed to update timezone',
+    );
+  }
+
+  /// Tells why the app's dates can differ from Odoo's: the app shows them in the
+  /// device's timezone, and the user's Odoo timezone is another one.
+  Widget _timezoneNotice(String? timezone) {
+    final mismatch = TimezoneMismatch.between(timezone);
+    if (mismatch == null) return const SizedBox.shrink();
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return Padding(
-      padding: const EdgeInsets.all(4.0),
-      child: Column(
+      padding: const EdgeInsets.only(top: 8, left: 4, right: 4),
+      child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            label,
-            style: TextStyle(
-              fontWeight: FontWeight.w400,
-              color: isDark ? Colors.white70 : const Color(0xff7F7F7F),
+          Padding(
+            padding: const EdgeInsets.only(top: 1),
+            child: Icon(
+              Icons.info_outline_rounded,
+              size: 16,
+              color: Colors.orange.shade700,
             ),
           ),
-          const SizedBox(height: 4),
-          Container(
-            margin: const EdgeInsets.symmetric(vertical: 6),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(12),
-              color: isDark ? const Color(0xFF2A2A2A) : const Color(0xffF8FAFB),
-              border: Border.all(color: Colors.transparent, width: 1),
-            ),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Icon(
-                  icon,
-                  color: isDark ? Colors.white70 : const Color(0xff7F7F7F),
-                  size: 20,
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: GestureDetector(
-                    onTap: onEdit,
-                    child: Text(
-                      value,
-                      style: TextStyle(
-                        fontSize: 15,
-                        color: controller.text.isNotEmpty
-                            ? (isDark ? Colors.white70 : Colors.black)
-                            : Colors.grey,
-                        fontWeight: controller.text.isNotEmpty
-                            ? FontWeight.w500
-                            : FontWeight.w400,
-                      ),
-                    ),
-                  ),
-                ),
-                IconButton(
-                  onPressed: onEdit,
-                  icon: Icon(
-                    Icons.edit,
-                    size: 18,
-                    color: isDark ? Colors.white70 : AppStyle.primaryColor,
-                  ),
-                ),
-              ],
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'Your device is on ${mismatch.deviceOffset}, but your Odoo '
+              'timezone is $timezone (${mismatch.userOffset}). The app shows '
+              "dates in the device's timezone, so they can differ from what "
+              'Odoo shows.',
+              style: TextStyle(
+                fontSize: 12,
+                height: 1.35,
+                color: isDark ? Colors.white60 : Colors.black54,
+              ),
             ),
           ),
         ],
@@ -861,614 +520,424 @@ class _ProfileFormPageState extends State<ProfileFormPage> {
     );
   }
 
-  /// Popup dialog to edit detailed address (street1, street2, state, country)
-  Future<void> _showEditPopup() async {
-    await showDialog(
-      context: context,
-      builder: (context) {
-        final isDark = Theme.of(context).brightness == Brightness.dark;
-        bool isCountryDropdownOpen = false;
+  // ------------------------------------------------------------------ build
 
-        return StatefulBuilder(
-          builder: (context, setDialogState) {
-            return AlertDialog(
-              backgroundColor: isDark ? Colors.grey[800] : Colors.white,
-              title: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text(
-                    'Edit Address Details',
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      fontSize: 18,
-                      color: isDark ? Colors.white : AppStyle.primaryColor,
-                    ),
+  Widget _profilePhoto(bool isDark, ProfileProvider provider) {
+    final imageBytes = _pickedImage ?? provider.userAvatar;
+    final name = provider.normalizeForEdit(provider.userData?['name']);
+    return Center(
+      child: Column(
+        children: [
+          Stack(
+            children: [
+              Container(
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                    color: isDark ? Colors.grey[600]! : Colors.grey[300]!,
+                    width: 3,
                   ),
-                ],
-              ),
-              content: Stack(
-                children: [
-                  SizedBox(
-                    height:
-                        MediaQuery.of(context).size.height *
-                        (isCountryDropdownOpen ? 0.60 : 0.42),
-                    width: MediaQuery.of(context).size.width * 0.95,
-                    child: SingleChildScrollView(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'Street 1',
-                            style: TextStyle(
-                              color: isDark
-                                  ? Colors.white70
-                                  : const Color(0xff7F7F7F),
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                          Container(
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(12),
-                              color: isDark
-                                  ? const Color(0xFF2A2A2A)
-                                  : const Color(0xffF8FAFB),
-                              border: Border.all(
-                                color: Colors.transparent,
-                                width: 1,
-                              ),
-                            ),
-                            margin: const EdgeInsets.symmetric(vertical: 6),
-                            child: TextField(
-                              controller: _street1Controller,
-                              style: TextStyle(
-                                fontWeight: FontWeight.w400,
-                                color: isDark ? Colors.white : Colors.black,
-                              ),
-                              decoration: InputDecoration(
-                                contentPadding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                  vertical: 8,
-                                ),
-                                errorBorder: InputBorder.none,
-                                focusedErrorBorder: InputBorder.none,
-                                hintText: 'Enter Street 1',
-                                hintStyle: TextStyle(
-                                  color: isDark
-                                      ? Colors.grey[500]
-                                      : Colors.grey[500],
-                                  fontStyle: FontStyle.italic,
-                                  fontSize: 14,
-                                  height: 1.0,
-                                ),
-                                prefixIcon: Icon(
-                                  HugeIcons.strokeRoundedNavigator01,
-                                  color: isDark
-                                      ? Colors.white70
-                                      : const Color(0xff7F7F7F),
-                                ),
-                                border: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(8),
-                                ),
-                                enabledBorder: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(8),
-                                  borderSide: const BorderSide(
-                                    color: Colors.transparent,
-                                    width: 1.5,
-                                  ),
-                                ),
-                                focusedBorder: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(8),
-                                  borderSide: BorderSide(
-                                    color: isDark
-                                        ? Colors.white
-                                        : AppStyle.primaryColor,
-                                    width: 2,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                          Text(
-                            'Street 2',
-                            style: TextStyle(
-                              color: isDark
-                                  ? Colors.white70
-                                  : const Color(0xff7F7F7F),
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                          Container(
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(12),
-                              color: isDark
-                                  ? const Color(0xFF2A2A2A)
-                                  : const Color(0xffF8FAFB),
-                              border: Border.all(
-                                color: Colors.transparent,
-                                width: 1,
-                              ),
-                            ),
-                            margin: const EdgeInsets.symmetric(vertical: 6),
-                            child: TextField(
-                              controller: _street2Controller,
-                              style: TextStyle(
-                                fontWeight: FontWeight.w400,
-                                color: isDark ? Colors.white : Colors.black,
-                              ),
-                              decoration: InputDecoration(
-                                contentPadding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                  vertical: 8,
-                                ),
-                                errorBorder: InputBorder.none,
-                                focusedErrorBorder: InputBorder.none,
-                                hintText: 'Enter Street 2',
-                                hintStyle: TextStyle(
-                                  color: isDark
-                                      ? Colors.grey[500]
-                                      : Colors.grey[500],
-                                  fontStyle: FontStyle.italic,
-                                  fontSize: 14,
-                                  height: 1.0,
-                                ),
-                                prefixIcon: Icon(
-                                  HugeIcons.strokeRoundedNavigator01,
-                                  color: isDark
-                                      ? Colors.white70
-                                      : const Color(0xff7F7F7F),
-                                ),
-                                border: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(8),
-                                ),
-                                enabledBorder: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(8),
-                                  borderSide: const BorderSide(
-                                    color: Colors.transparent,
-                                    width: 1.5,
-                                  ),
-                                ),
-                                focusedBorder: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(8),
-                                  borderSide: BorderSide(
-                                    color: isDark
-                                        ? Colors.white
-                                        : AppStyle.primaryColor,
-                                    width: 2,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                          Text(
-                            'State',
-                            style: TextStyle(
-                              color: isDark
-                                  ? Colors.white70
-                                  : const Color(0xff7F7F7F),
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                          Container(
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(12),
-                              color: isDark
-                                  ? const Color(0xFF2A2A2A)
-                                  : const Color(0xffF8FAFB),
-                              border: Border.all(
-                                color: Colors.transparent,
-                                width: 1,
-                              ),
-                            ),
-                            margin: const EdgeInsets.symmetric(vertical: 6),
-                            child: DropdownSearch<Map<String, dynamic>>(
-                              popupProps: PopupProps.menu(
-                                showSearchBox: true,
-                                menuProps: MenuProps(
-                                  backgroundColor: isDark
-                                      ? Colors.black
-                                      : Colors.white,
-                                  borderRadius: BorderRadius.circular(12),
-                                  elevation: 4,
-                                ),
-                                searchFieldProps: TextFieldProps(
-                                  style: TextStyle(fontWeight: FontWeight.w400),
-                                  decoration: InputDecoration(
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 8,
-                                    ),
-                                    errorBorder: InputBorder.none,
-                                    focusedErrorBorder: InputBorder.none,
-                                    labelText: "Search State",
-                                    labelStyle: TextStyle(
-                                      color: isDark
-                                          ? Colors.grey[500]
-                                          : Colors.grey[500],
-                                      fontStyle: FontStyle.italic,
-                                      fontSize: 14,
-                                      height: 1.0,
-                                    ),
-                                    prefixIcon: Icon(Icons.search),
-                                    border: OutlineInputBorder(),
-                                  ),
-                                ),
-                              ),
-                              items: states,
-                              itemAsString: (item) => item['name'] ?? '',
-                              selectedItem: selectedState,
-                              onChanged: (value) {
-                                setState(() {
-                                  selectedState = value;
-                                  selectedStateId = value?['id'];
-                                });
-                              },
-                              dropdownDecoratorProps: DropDownDecoratorProps(
-                                dropdownSearchDecoration: InputDecoration(
-                                  contentPadding: const EdgeInsets.symmetric(
-                                    horizontal: 12,
-                                    vertical: 8,
-                                  ),
-                                  errorBorder: InputBorder.none,
-                                  focusedErrorBorder: InputBorder.none,
-                                  hintText: 'Select State',
-                                  hintStyle: TextStyle(
-                                    color: isDark
-                                        ? Colors.grey[500]
-                                        : Colors.grey[500],
-                                    fontStyle: FontStyle.italic,
-                                    fontSize: 14,
-                                    height: 1.0,
-                                  ),
-                                  prefixIcon: Icon(
-                                    HugeIcons.strokeRoundedRoadLocation01,
-                                    color: isDark
-                                        ? Colors.white70
-                                        : const Color(0xff7F7F7F),
-                                  ),
-                                  border: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(8),
-                                  ),
-                                  enabledBorder: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(8),
-                                    borderSide: const BorderSide(
-                                      color: Colors.transparent,
-                                      width: 1.5,
-                                    ),
-                                  ),
-                                  focusedBorder: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(8),
-                                    borderSide: BorderSide(
-                                      color: isDark
-                                          ? Colors.white
-                                          : AppStyle.primaryColor,
-                                      width: 2,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                          Text(
-                            'Country',
-                            style: TextStyle(
-                              color: isDark
-                                  ? Colors.white70
-                                  : const Color(0xff7F7F7F),
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                          Container(
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(12),
-                              color: isDark
-                                  ? const Color(0xFF2A2A2A)
-                                  : const Color(0xffF8FAFB),
-                              border: Border.all(
-                                color: Colors.transparent,
-                                width: 1,
-                              ),
-                            ),
-                            margin: const EdgeInsets.symmetric(vertical: 6),
-                            child: DropdownSearch<Map<String, dynamic>>(
-                              popupProps: PopupProps.menu(
-                                showSearchBox: true,
-                                onDismissed: () {
-                                  setDialogState(
-                                    () => isCountryDropdownOpen = false,
-                                  );
-                                },
-                                menuProps: MenuProps(
-                                  backgroundColor: isDark
-                                      ? Colors.black
-                                      : Colors.white,
-                                  borderRadius: BorderRadius.circular(12),
-                                  elevation: 4,
-                                ),
-                                searchFieldProps: TextFieldProps(
-                                  style: TextStyle(
-                                    color: isDark
-                                        ? Colors.white70
-                                        : const Color(0xff7F7F7F),
-                                  ),
-                                  decoration: InputDecoration(
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 8,
-                                    ),
-                                    errorBorder: InputBorder.none,
-                                    focusedErrorBorder: InputBorder.none,
-                                    labelText: "Search Country",
-                                    labelStyle: TextStyle(
-                                      color: isDark
-                                          ? Colors.grey[500]
-                                          : Colors.grey[500],
-                                      fontStyle: FontStyle.italic,
-                                      fontSize: 14,
-                                      height: 1.0,
-                                    ),
-                                    prefixIcon: Icon(Icons.search),
-                                    border: OutlineInputBorder(),
-                                  ),
-                                ),
-                              ),
-                              onBeforePopupOpening: (selectedState) async {
-                                setDialogState(
-                                  () => isCountryDropdownOpen = true,
-                                );
-                                return true;
-                              },
-                              items: countries,
-                              itemAsString: (item) => item['name'] ?? '',
-                              selectedItem: selectedCountry,
-                              onChanged: (value) {
-                                setState(() {
-                                  selectedCountry = value;
-                                  selectedCountryId = value?['id'];
-                                });
-                              },
-                              dropdownDecoratorProps: DropDownDecoratorProps(
-                                dropdownSearchDecoration: InputDecoration(
-                                  contentPadding: const EdgeInsets.symmetric(
-                                    horizontal: 12,
-                                    vertical: 8,
-                                  ),
-                                  errorBorder: InputBorder.none,
-                                  focusedErrorBorder: InputBorder.none,
-                                  hintText: 'Select Country',
-                                  hintStyle: TextStyle(
-                                    color: isDark
-                                        ? Colors.grey[500]
-                                        : Colors.grey[500],
-                                    fontStyle: FontStyle.italic,
-                                    fontSize: 14,
-                                    height: 1.0,
-                                  ),
-                                  prefixIcon: Icon(
-                                    HugeIcons.strokeRoundedFlag02,
-                                    color: isDark
-                                        ? Colors.white70
-                                        : const Color(0xff7F7F7F),
-                                  ),
-                                  border: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(8),
-                                  ),
-                                  enabledBorder: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(8),
-                                    borderSide: const BorderSide(
-                                      color: Colors.transparent,
-                                      width: 1.5,
-                                    ),
-                                  ),
-                                  focusedBorder: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(8),
-                                    borderSide: BorderSide(
-                                      color: isDark
-                                          ? Colors.white
-                                          : AppStyle.primaryColor,
-                                      width: 2,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  if (isSaving)
-                    Positioned.fill(
-                      child: Center(
-                        child: LoadingAnimationWidget.fourRotatingDots(
-                          color: isDark ? Colors.white : AppStyle.primaryColor,
-                          size: 50,
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-              actions: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: ElevatedButton(
-                        onPressed: () {
-                          Navigator.pop(context);
-                        },
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: isDark
-                              ? Colors.white
-                              : Colors.black87,
-                          backgroundColor: isDark
-                              ? Colors.grey[800]
-                              : Colors.white,
-                          side: BorderSide(
-                            color: isDark ? Colors.white : Color(0xFFBB2649),
-                          ),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(8.0),
-                          ),
-                        ),
-                        child: Text(
-                          "CANCEL",
-                          style: TextStyle(
-                            fontWeight: FontWeight.bold,
-                            color: isDark
-                                ? Colors.white
-                                : AppStyle.primaryColor,
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: ElevatedButton(
-                        onPressed: () async {
-                          setDialogState(() {
-                            isSaving = true;
-                          });
-                          final profileService = ProfileService();
-                          await profileService.initializeClient();
-                          final updateData = {
-                            'street': _street1Controller.text,
-                            'street2': _street2Controller.text,
-                            'state_id': selectedStateId,
-                            'country_id': selectedCountryId,
-                          };
-                          final success = await profileService
-                              .updateUserAddress(updateData);
-                          if (success) {
-                            profiles = await profileService.loadProfile();
-                            final profile = profiles.first;
-
-                            setState(() {
-                              _nameController.text = profile.name;
-                              _emailController.text = profile.mail;
-                              _phoneController.text = profile.phone;
-                              _addressController.text = profile.address;
-                              _companyController.text = profile.company;
-                              _street1Controller.text = profile.street;
-                              _street2Controller.text = profile.street2;
-                              selectedState = {
-                                'id': profile.stateId,
-                                'name': profile.state,
-                              };
-
-                              selectedCountry = {
-                                'id': profile.countryId,
-                                'name': profile.country,
-                              };
-                              isEdited = true;
-                            });
-                            setDialogState(() {
-                              isSaving = false;
-                            });
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                backgroundColor: Colors.green,
-                                content: Text(
-                                  'Address updated successfully',
-                                  style: TextStyle(
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                                behavior: SnackBarBehavior.floating,
-                                duration: const Duration(seconds: 3),
-                              ),
-                            );
-                          } else {
-                            setDialogState(() {
-                              isSaving = false;
-                            });
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                backgroundColor: Colors.red,
-                                content: Text(
-                                  'Failed to update address',
-                                  style: TextStyle(
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                                behavior: SnackBarBehavior.floating,
-                                duration: const Duration(seconds: 3),
-                              ),
-                            );
-                          }
-                          Navigator.pop(context);
-                        },
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: isDark
-                              ? Colors.white
-                              : AppStyle.primaryColor,
-                          foregroundColor: isDark ? Colors.black : Colors.white,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                        ),
-                        child: Text(
-                          'SAVE',
-                          style: TextStyle(
-                            color: isDark ? Colors.black : Colors.white,
-                            fontWeight: FontWeight.bold,
-                            fontSize: 16,
-                          ),
-                        ),
-                      ),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.1),
+                      blurRadius: 16,
+                      offset: const Offset(0, 6),
+                      spreadRadius: 2,
                     ),
                   ],
                 ),
-              ],
-            );
-          },
-        );
-      },
-    );
-  }
-
-  /// Shimmer loading UI for profile form
-  Widget _buildShimmerLoading() {
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        children: [
-          Shimmer.fromColors(
-            baseColor: Colors.grey[300]!,
-            highlightColor: Colors.grey[100]!,
-            child: const CircleAvatar(
-              radius: 50,
-              backgroundColor: Colors.white,
-            ),
+                child: ProfileImage(
+                  avatarBytes: imageBytes,
+                  isSvg: imageBytes != null && isSvgBytes(imageBytes),
+                  size: 120,
+                  isProfile: true,
+                  backgroundColor: AppColors.white,
+                ),
+              ),
+              if (_isEditing)
+                Positioned(
+                  bottom: 8,
+                  right: 8,
+                  child: InkWell(
+                    onTap: _showImageSourceActionSheet,
+                    borderRadius: BorderRadius.circular(20),
+                    child: Container(
+                      width: 36,
+                      height: 36,
+                      decoration: BoxDecoration(
+                        color: AppColors.primary,
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: isDark ? Colors.grey[900]! : Colors.white,
+                          width: 3,
+                        ),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withValues(alpha: 0.2),
+                            blurRadius: 8,
+                            offset: const Offset(0, 2),
+                          ),
+                        ],
+                      ),
+                      child: const HugeIcon(
+                        icon: HugeIcons.strokeRoundedCamera02,
+                        color: Colors.white,
+                        size: 18,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
           ),
-          const SizedBox(height: 20),
-          _shimmerBox(height: 50),
-          const SizedBox(height: 12),
-          _shimmerBox(height: 80),
-          const SizedBox(height: 12),
-          _shimmerBox(height: 50),
-          const SizedBox(height: 12),
-          _shimmerBox(height: 50),
-          const SizedBox(height: 12),
-          _shimmerBox(height: 50),
+          const SizedBox(height: 6),
+          if (name.isNotEmpty)
+            Text(
+              name,
+              style: TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w400,
+                color: isDark ? Colors.grey[400] : Colors.grey[800],
+                letterSpacing: 0.1,
+              ),
+              textAlign: TextAlign.center,
+            ),
         ],
       ),
     );
   }
 
-  Widget _shimmerBox({double height = 50}) {
-    return Shimmer.fromColors(
-      baseColor: Colors.grey[300]!,
-      highlightColor: Colors.grey[100]!,
-      child: Container(
-        height: height,
-        width: double.infinity,
-        decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(8),
+  /// The profile rows this server can actually store, in display order. A
+  /// field the connected Odoo does not define is left out entirely rather
+  /// than shown as an empty row — the write path has nowhere to put it.
+  List<Widget> _buildRows(
+    ProfileProvider provider,
+    Map<String, dynamic> userData,
+  ) {
+    final rows = <Widget>[];
+
+    void add(String field, Widget Function() row, {double gap = 16}) {
+      if (!provider.isProfileFieldAvailable(field)) return;
+      if (rows.isNotEmpty) rows.add(SizedBox(height: gap));
+      rows.add(row());
+    }
+
+    // The shown value comes straight from the loaded profile; the controller
+    // only matters while editing.
+    String shown(String field) => provider.normalizeForEdit(userData[field]);
+
+    add(
+      'name',
+      () => ProfileField(
+        label: 'Full Name',
+        isRequired: true,
+        value: shown('name'),
+        icon: HugeIcons.strokeRoundedUserAccount,
+        isEditing: _isEditing,
+        controller: _nameController,
+        validator: _nameError,
+      ),
+    );
+    add(
+      'email',
+      () => ProfileField(
+        label: 'Email',
+        isRequired: true,
+        value: shown('email'),
+        icon: HugeIcons.strokeRoundedMail01,
+        isEditing: _isEditing,
+        controller: _emailController,
+        keyboardType: TextInputType.emailAddress,
+        validator: _emailError,
+      ),
+    );
+    add(
+      'phone',
+      () => ProfileField(
+        label: 'Phone',
+        value: shown('phone'),
+        icon: HugeIcons.strokeRoundedCall02,
+        isEditing: _isEditing,
+        controller: _phoneController,
+        keyboardType: TextInputType.phone,
+        validator: (v) => _phoneError(v, 'phone'),
+      ),
+    );
+    add(
+      'mobile',
+      () => ProfileField(
+        label: 'Mobile',
+        value: shown('mobile'),
+        icon: HugeIcons.strokeRoundedSmartPhone01,
+        isEditing: _isEditing,
+        controller: _mobileController,
+        keyboardType: TextInputType.phone,
+        validator: (v) => _phoneError(v, 'mobile'),
+      ),
+    );
+    add(
+      'website',
+      () => ProfileField(
+        label: 'Website',
+        value: shown('website'),
+        icon: HugeIcons.strokeRoundedWebDesign02,
+        isEditing: _isEditing,
+        controller: _websiteController,
+        keyboardType: TextInputType.url,
+        validator: _websiteError,
+      ),
+    );
+    add(
+      'function',
+      () => ProfileField(
+        label: 'Job Title',
+        value: shown('function'),
+        icon: HugeIcons.strokeRoundedWorkHistory,
+        isEditing: _isEditing,
+        controller: _jobTitleController,
+      ),
+    );
+    add(
+      'tz',
+      () => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          ProfileField(
+            label: 'Timezone',
+            value: provider.timezoneLabel(shown('tz')),
+            icon: HugeIcons.strokeRoundedClock01,
+            isEditing: _isEditing,
+            onEdit: _isEditing ? _showTimezonePicker : null,
+          ),
+          _timezoneNotice(shown('tz')),
+        ],
+      ),
+    );
+    // Read-only: tapping explains why.
+    add(
+      'company_id',
+      () => ProfileField(
+        label: 'Company',
+        value: _nameOf(userData['company_id']) ?? '',
+        icon: HugeIcons.strokeRoundedBuilding05,
+        isEditing: _isEditing,
+        onNonEditableTap: () => CustomSnackbar.showInfo(
+          context,
+          'Company cannot be modified from this screen',
+        ),
+      ),
+    );
+    add(
+      'parent_id',
+      () => ProfileField(
+        label: 'Related Company',
+        value: _nameOf(userData['parent_id']) ?? '',
+        icon: HugeIcons.strokeRoundedBuilding01,
+        isEditing: _isEditing,
+        onEdit: _isEditing ? _showRelatedCompanyPicker : null,
+      ),
+    );
+
+    const addressFields = [
+      'street',
+      'street2',
+      'city',
+      'zip',
+      'state_id',
+      'country_id',
+    ];
+    if (addressFields.any(provider.isProfileFieldAvailable)) {
+      if (rows.isNotEmpty) rows.add(const SizedBox(height: 20));
+      rows.add(
+        ProfileField(
+          label: 'Address',
+          value: provider.formatAddress(userData),
+          icon: HugeIcons.strokeRoundedLocation05,
+          isEditing: _isEditing,
+          onEdit: _isEditing ? _showEditAddress : null,
+        ),
+      );
+    }
+    return rows;
+  }
+
+  Widget _offlineBanner(bool isDark) {
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: isDark ? const Color(0xFF2A2A2A) : const Color(0xFFFFF3CD),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: isDark ? Colors.white12 : const Color(0xFFFFEEBA),
+        ),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            Icons.wifi_off_rounded,
+            size: 18,
+            color: isDark ? Colors.white70 : const Color(0xFF856404),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'You are offline. Reconnect to save changes.',
+              style: TextStyle(
+                fontSize: 12.5,
+                color: isDark ? Colors.white70 : const Color(0xFF856404),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final barColor = isDark ? Colors.grey[900]! : Colors.white;
+
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, result) async {
+        if (!didPop) await _handleBack();
+      },
+      child: SafeScaffold(
+        backgroundColor: barColor,
+        appBar: AppBar(
+          title: Text(
+            'Profile Details',
+            style: TextStyle(
+              fontWeight: FontWeight.bold,
+              color: isDark ? Colors.white : Colors.black,
+              fontSize: 18,
+            ),
+          ),
+          leading: IconButton(
+            onPressed: _handleBack,
+            icon: HugeIcon(
+              icon: HugeIcons.strokeRoundedArrowLeft01,
+              color: isDark ? Colors.white : Colors.black,
+            ),
+          ),
+          backgroundColor: barColor,
+          surfaceTintColor: Colors.transparent,
+          actions: [
+            ...[
+              if (_isEditing)
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: TextButton(
+                    onPressed: _cancelEdit,
+                    child: Text(
+                      'Cancel',
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w500,
+                        letterSpacing: 0.2,
+                        color: isDark ? Colors.grey[400] : Colors.grey[600],
+                      ),
+                    ),
+                  ),
+                ),
+              // Rebuilt on every keystroke, so Save lights up as soon as a
+              // field differs from the loaded profile and dims again when the
+              // edit is undone or a required field is emptied.
+              ListenableBuilder(
+                listenable: Listenable.merge([
+                  _provider,
+                  _nameController,
+                  _emailController,
+                  _phoneController,
+                  _mobileController,
+                  _websiteController,
+                  _jobTitleController,
+                ]),
+                builder: (context, _) {
+                  final loaded = _provider.userData != null;
+                  final canSave = !_isEditing || _canSave;
+                  final enabled = loaded && canSave;
+                  return TextButton(
+                    onPressed: !enabled
+                        ? null
+                        : () => _isEditing ? _save() : _startEditing(),
+                    child: Text(
+                      _isEditing ? 'Save' : 'Edit',
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: 0.2,
+                        color: !enabled
+                            ? (isDark ? Colors.grey[600] : Colors.grey[400])
+                            : _isEditing
+                            ? (isDark ? Colors.white : Colors.black)
+                            : (AppColors.primary),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ],
+          ],
+        ),
+        body: Consumer<ProfileProvider>(
+          builder: (context, provider, _) {
+            // Gated on the whole initial load, not merely on `userData` being
+            // non-null: a cached profile can populate it almost instantly,
+            // well before the live fetch finishes. Waiting keeps the shimmer
+            // up for the entire load so the screen appears once, fully
+            // populated, instead of flashing stale values and then jumping.
+            if (!provider.initialLoadComplete) return const ProfileShimmer();
+
+            final userData = provider.userData;
+            if (userData == null) {
+              if (!provider.hasInternet) {
+                return ErrorLottie(
+                  title: 'No Internet Connection',
+                  subTitle:
+                      'You are offline. Profile will appear when data is available.',
+                  onPressed: () => provider.fetchUserProfile(),
+                );
+              }
+              if (provider.error != null) {
+                return ErrorLottie(
+                  title: 'Error',
+                  subTitle: 'Something went wrong. Please try again later',
+                  onPressed: () => provider.fetchUserProfile(),
+                );
+              }
+              return const EmptyLottie(title: 'No profile data available');
+            }
+
+            return RefreshIndicator(
+              onRefresh: () => provider.fetchUserProfile(),
+              child: SingleChildScrollView(
+                physics: const AlwaysScrollableScrollPhysics(),
+                padding: const EdgeInsets.all(20),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (!provider.hasInternet) ...[
+                      _offlineBanner(isDark),
+                      const SizedBox(height: 16),
+                    ],
+                    _profilePhoto(isDark, provider),
+                    const SizedBox(height: 32),
+                    const Text(
+                      'Personal Information',
+                      style: TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    const SizedBox(height: 20),
+                    ..._buildRows(provider, userData),
+                    const SizedBox(height: 32),
+                  ],
+                ),
+              ),
+            );
+          },
         ),
       ),
     );

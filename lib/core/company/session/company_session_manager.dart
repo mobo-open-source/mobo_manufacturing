@@ -1,13 +1,34 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:odoo_rpc/odoo_rpc.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../../LoginPage/models/session_model.dart';
 import '../../../LoginPage/services/auth_service.dart';
+import '../../../LoginPage/services/odoo_server_database.dart';
 import '../../../LoginPage/services/storage_service.dart';
+import '../../../shared/utils/database_expiry.dart';
+import '../../network/odoo_user_agent_client.dart';
 import '../../security/secure_storage_service.dart';
+import '../../security/session_store.dart';
+import '../../session/user_scoped_cache.dart';
 import '../services/connectivity_service.dart';
+
+/// The server no longer accepts the active session: it was logged out in
+/// Odoo (Preferences → Devices), the password changed, or `db_name` moved the
+/// server to another database. A [OdooSessionExpiredException], so every
+/// screen that already handles an expired session handles this one too.
+class SessionEndedException extends OdooSessionExpiredException {
+  SessionEndedException() : super(userMessage);
+
+  /// What the user is told.
+  static const String userMessage =
+      'Your session has expired. Please sign in again.';
+
+  @override
+  String toString() => userMessage;
+}
 
 /// Central manager for Odoo session lifecycle and RPC safety handling.
 ///
@@ -16,10 +37,27 @@ import '../services/connectivity_service.dart';
 /// - Session caching & refresh
 /// - Odoo client lifecycle
 /// - Company context injection
-/// - Safe RPC calls with auto re-authentication
+/// - Safe RPC calls that sign out once the server ends the session
 class CompanySessionManager {
   static OdooClient? _client;
   static SessionModel? _cachedSession;
+
+  /// Identity the cached [_client] was built for, as
+  /// `url|database|sessionId|userId`.
+  ///
+  /// Compared against local storage on every use so a client can never outlive
+  /// the account that created it, no matter which code path repointed the
+  /// stored session.
+  static String? _clientFingerprint;
+
+  static int _identityGeneration = 0;
+
+  /// Bumped whenever the active account changes.
+  ///
+  /// Long running fetches capture this before their first await and discard
+  /// their result if it has moved, so a slow response for the previous account
+  /// cannot land on the new account's screen.
+  static int get identityGeneration => _identityGeneration;
 
   /// Prevents parallel refresh calls.
   static bool _isRefreshing = false;
@@ -57,24 +95,33 @@ class CompanySessionManager {
     await getCurrentSession();
   }
 
-  /// Returns cached session or loads from local storage.
+  /// Returns the active session, loading it from local storage whenever the
+  /// cached copy is missing or belongs to a different account.
+  ///
+  /// The identity comparison is what stops a stale cache from outliving an
+  /// account switch: any path that repoints the stored session — switching
+  /// accounts, a 2FA login overwriting the session cookie — is picked up here
+  /// even if it forgot to call [clearSessionCache].
   static Future<SessionModel?> getCurrentSession() async {
-    if (_cachedSession != null) return _cachedSession;
-
     final prefs = await SharedPreferences.getInstance();
     final isLoggedIn = prefs.getBool('isLoggedIn') ?? false;
     if (!isLoggedIn) return null;
 
-    final String? sessionId = prefs.getString('sessionId');
+    final String sessionId = await SessionStore.current();
     final int? userId = prefs.getInt('userId');
     final String? url = prefs.getString('url');
 
-    if (sessionId == null ||
-        sessionId.isEmpty ||
-        userId == null ||
-        url == null ||
-        url.isEmpty) {
+    if (sessionId.isEmpty || userId == null || url == null || url.isEmpty) {
       return null;
+    }
+
+    /// Only the identity is compared: company selection is updated in memory
+    /// alongside disk, and comparing it too would throw away a company switch.
+    final cached = _cachedSession;
+    if (cached != null &&
+        cached.sessionId == sessionId &&
+        cached.userId == userId) {
+      return cached;
     }
 
     /// Convert stored allowed company ids (string list) to int list.
@@ -124,6 +171,10 @@ class CompanySessionManager {
   }
 
   /// Initializes session from browser session cookie.
+  ///
+  /// [sessionInfo] is Odoo's `session_info`: the login is under `username`
+  /// (there is no `login` key in any version) and the company only under
+  /// `user_companies.current_company`, so both are resolved here.
   static Future<void> loginFromBrowserSession({
     required String sessionId,
     required String url,
@@ -132,20 +183,28 @@ class CompanySessionManager {
   }) async {
     final prefs = await SharedPreferences.getInstance();
 
+    final String userLogin =
+        (sessionInfo['username'] ?? sessionInfo['login'] ?? '').toString();
+    final company = _currentCompanyOf(sessionInfo);
+    final String serverVersion =
+        (sessionInfo['server_version'] ??
+                (sessionInfo['server_version_info'] as List?)?.first ??
+                '')
+            .toString();
+    final int majorVersion = AuthService().parseMajorVersion(serverVersion);
+
     /// Persist session basics.
     await prefs.setBool('isLoggedIn', true);
     await prefs.setString('url', url);
     await prefs.setString('database', database);
-    await prefs.setString('sessionId', sessionId);
+    await SessionStore.saveCurrent(sessionId);
 
     /// Persist user/session metadata.
     await prefs.setInt('userId', sessionInfo['uid']);
     await prefs.setString('userName', sessionInfo['name']);
-    await prefs.setString('userLogin', sessionInfo['login']);
-    await prefs.setString(
-      'serverVersion',
-      sessionInfo['server_version'].toString(),
-    );
+    await prefs.setString('userLogin', userLogin);
+    await prefs.setString('serverVersion', serverVersion);
+    await prefs.setInt('version', majorVersion);
     await prefs.setString(
       'userLang',
       sessionInfo['user_context']['lang'] ?? 'en_US',
@@ -155,8 +214,8 @@ class CompanySessionManager {
       sessionInfo['user_context']['tz'] ?? 'UTC',
     );
     await prefs.setInt('partnerId', sessionInfo['partner_id']);
-    await prefs.setInt('companyId', sessionInfo['company_id']);
-    await prefs.setString('company_name', sessionInfo['company_name']);
+    await prefs.setInt('companyId', company.id);
+    await prefs.setString('company_name', company.name);
     await prefs.setBool('isSystem', sessionInfo['is_system'] ?? false);
 
     /// Build Odoo session object.
@@ -165,37 +224,70 @@ class CompanySessionManager {
       dbName: database,
       userId: sessionInfo['uid'],
       partnerId: sessionInfo['partner_id'],
-      userLogin: sessionInfo['login'],
+      userLogin: userLogin,
       userName: sessionInfo['name'],
       userLang: sessionInfo['user_context']['lang'] ?? 'en_US',
       userTz: sessionInfo['user_context']['tz'] ?? 'UTC',
       isSystem: sessionInfo['is_system'] ?? false,
-      serverVersion: sessionInfo['server_version'].toString(),
-      companyId: sessionInfo['company_id'],
+      serverVersion: serverVersion,
+      companyId: company.id,
       allowedCompanies: [],
     );
 
     /// Reset old client before creating new one.
     _client?.close();
-    _client = OdooClient(url, sessionId: odooSession);
+    _client = OdooClient(
+      url,
+      sessionId: odooSession,
+      httpClient: OdooUserAgentClient(),
+    );
+    _clientFingerprint = await _storedIdentity();
 
     /// Cache session locally.
     _cachedSession = SessionModel(
       sessionId: sessionId,
       userId: sessionInfo['uid'],
       userName: sessionInfo['name'],
-      userLogin: sessionInfo['login'],
+      userLogin: userLogin,
       serverVersion: odooSession.serverVersion,
       userLang: odooSession.userLang,
       partnerId: odooSession.partnerId,
       userTimezone: odooSession.userTz,
       companyId: odooSession.companyId,
-      companyName: sessionInfo['company_name'],
+      companyName: company.name,
       isSystem: odooSession.isSystem,
+      version: majorVersion,
     );
 
     _lastAuthTime = DateTime.now();
     _onSessionUpdated?.call(_cachedSession!);
+  }
+
+  /// Current company of a `session_info` payload.
+  ///
+  /// `user_companies.current_company` is a plain id since Odoo 15 (a
+  /// `[id, name]` pair in 13/14) and is the only place any version carries the
+  /// company — the top-level `company_id` / `company_name` keys never existed.
+  static ({int id, String name}) _currentCompanyOf(
+    Map<String, dynamic> sessionInfo,
+  ) {
+    final companies = sessionInfo['user_companies'];
+    if (companies is Map) {
+      final current = companies['current_company'];
+      final int? id = current is List ? current.first as int? : current as int?;
+      if (id != null) {
+        final allowed = companies['allowed_companies'];
+        final entry = allowed is Map ? allowed['$id'] : null;
+        final name = entry is Map
+            ? entry['name']
+            : (current is List && current.length > 1 ? current[1] : null);
+        return (id: id, name: (name ?? '').toString());
+      }
+    }
+    return (
+      id: (sessionInfo['company_id'] as int?) ?? 1,
+      name: (sessionInfo['company_name'] ?? '').toString(),
+    );
   }
 
   /// Authenticates user and creates new session.
@@ -204,7 +296,7 @@ class CompanySessionManager {
     required String database,
     required String userLogin,
     required String password,
-    session_Id,
+    existingSessionId,
     bool autoLoadCompanies = true,
   }) async {
     /// Ensure URL contains protocol.
@@ -228,14 +320,33 @@ class CompanySessionManager {
       database: database,
       username: userLogin,
       password: password,
-      sessionId: session_Id,
+      sessionId: existingSessionId,
     );
 
     if (sessionModel == null) return false;
 
+    /// Signing in as somebody else must not inherit the previous account's
+    /// company selection, cached profile, running timers or offline master
+    /// data. Doing it here covers every login path — password, 2FA and
+    /// "add account" — while a plain session refresh for the same user keeps
+    /// its still valid caches.
+    final identityChanged = await UserScopedCache.clearIfIdentityChanged(
+      url: normalizedUrl,
+      database: database,
+      userLogin: userLogin,
+    );
+
+    /// The same account signing in again — a refresh, or the company switch
+    /// that asks for one — keeps the companies it chose to read from: the
+    /// server only reports all of them, and saving that would widen every
+    /// request until the company selector is next opened.
+    final signedIn = identityChanged
+        ? sessionModel
+        : await _keepingChosenCompanies(sessionModel);
+
     /// Persist session & login state.
     final storage = StorageService();
-    await storage.saveSession(sessionModel);
+    await storage.saveSession(signedIn);
     await storage.saveLoginState(
       isLoggedIn: true,
       database: database,
@@ -245,7 +356,7 @@ class CompanySessionManager {
     /// Recreate Odoo client using stored values.
     final prefs = await SharedPreferences.getInstance();
     final db = prefs.getString('database') ?? '';
-    final sessionId = prefs.getString('sessionId') ?? '';
+    final sessionId = await SessionStore.current();
     final serverVersion = prefs.getString('serverVersion') ?? '';
     final userLang = prefs.getString('userLang') ?? '';
     final allowedCompaniesStringList =
@@ -271,23 +382,101 @@ class CompanySessionManager {
     _client?.close();
     _client = null;
 
-    _client = OdooClient(normalizedUrl, sessionId: session);
-    _cachedSession = sessionModel;
+    _client = OdooClient(
+      normalizedUrl,
+      sessionId: session,
+      httpClient: OdooUserAgentClient(),
+    );
+    _clientFingerprint = await _storedIdentity();
+    _cachedSession = signedIn;
     _lastAuthTime = DateTime.now();
+    if (identityChanged) _identityGeneration++;
 
     ConnectivityService.instance.setCurrentServerUrl(normalizedUrl);
-    _onSessionUpdated?.call(sessionModel);
+    _onSessionUpdated?.call(signedIn);
+
+    /// Kept in platform secure storage so [refreshSession] can re-authenticate
+    /// without bouncing the user to the login screen. It is also what makes
+    /// switching back to a saved account work after Odoo has expired its
+    /// session. Stored under the login Odoo reported rather than the one that
+    /// was typed, so the key matches what [refreshSession] looks up.
+    await SecureStorageService().savePassword(
+      url: normalizedUrl,
+      database: database,
+      username: (sessionModel.userLogin?.isNotEmpty ?? false)
+          ? sessionModel.userLogin!
+          : userLogin,
+      password: password,
+    );
+    await OdooServerDatabase.rememberDatabase(normalizedUrl, database);
 
     return true;
   }
 
+  /// [session] reading from the companies the user ticked in the company
+  /// selector (`selected_allowed_company_ids`), when they ticked any that are
+  /// theirs; as it is otherwise.
+  static Future<SessionModel> _keepingChosenCompanies(
+    SessionModel session,
+  ) async {
+    final prefs = await SharedPreferences.getInstance();
+    final chosen = chosenCompanies(
+      userCompanies: session.allowedCompanyIds,
+      stored: prefs.getStringList('selected_allowed_company_ids') ?? const [],
+    );
+    if (chosen.isEmpty) return session;
+
+    return SessionModel(
+      sessionId: session.sessionId,
+      userName: session.userName,
+      userLogin: session.userLogin,
+      userId: session.userId,
+      serverVersion: session.serverVersion,
+      userLang: session.userLang,
+      partnerId: session.partnerId,
+      userTimezone: session.userTimezone,
+      companyId: session.companyId,
+      companyName: session.companyName,
+      isSystem: session.isSystem,
+      version: session.version,
+      allowedCompanyIds: chosen,
+    );
+  }
+
+  /// The ids in [stored] (as the preferences hold them) that are among
+  /// [userCompanies], in the order they were stored.
+  @visibleForTesting
+  static List<int> chosenCompanies({
+    required List<int> userCompanies,
+    required List<String> stored,
+  }) => [
+    for (final raw in stored)
+      if (int.tryParse(raw) case final id? when userCompanies.contains(id)) id,
+  ];
+
   /// Clears cached session and client instance.
+  ///
+  /// Also bumps [identityGeneration], so any request already in flight for the
+  /// outgoing account is ignored when it comes back.
   static Future<void> clearSessionCache() async {
     _cachedSession = null;
     _client?.close();
     _client = null;
+    _clientFingerprint = null;
     _lastAuthTime = null;
     _isRefreshing = false;
+    _identityGeneration++;
+  }
+
+  /// Identity of the account currently persisted in local storage.
+  static Future<String> _storedIdentity() async {
+    final prefs = await SharedPreferences.getInstance();
+    return [
+      prefs.getString('url') ?? '',
+      prefs.getString('database') ?? '',
+      await SessionStore.current(),
+      prefs.getInt('userId') ?? 0,
+    ].join('|');
   }
 
   /// Restores session for selected company context.
@@ -304,7 +493,9 @@ class CompanySessionManager {
       await ConnectivityService.instance.ensureInternetOrThrow();
       await ConnectivityService.instance.ensureServerReachable(url);
 
-      /// Update session with new company selection.
+      /// Update session with new company selection. The allowed companies are
+      /// carried over: dropping them here would clear the persisted
+      /// `allowed_company_ids` that every request is scoped by.
       final updatedSession = SessionModel(
         sessionId: session.sessionId,
         userName: session.userName,
@@ -318,11 +509,12 @@ class CompanySessionManager {
         companyName: session.companyName,
         isSystem: session.isSystem,
         version: session.version,
+        allowedCompanyIds: session.allowedCompanyIds,
       );
 
       final prefs = await SharedPreferences.getInstance();
       final db = prefs.getString('database') ?? '';
-      final sessionId = prefs.getString('sessionId') ?? '';
+      final sessionId = await SessionStore.current();
       final serverVersion = prefs.getString('serverVersion') ?? '';
       final userLang = prefs.getString('userLang') ?? '';
       final allowedCompaniesStringList =
@@ -346,10 +538,15 @@ class CompanySessionManager {
         allowedCompanies: allowedCompanies,
       );
 
-      final OdooClient client = OdooClient(url, sessionId: odooSession);
+      final OdooClient client = OdooClient(
+        url,
+        sessionId: odooSession,
+        httpClient: OdooUserAgentClient(),
+      );
       await StorageService().saveSession(updatedSession);
 
       _client = client;
+      _clientFingerprint = await _storedIdentity();
       _cachedSession = updatedSession;
       _lastAuthTime = DateTime.now();
       ConnectivityService.instance.setCurrentServerUrl(url);
@@ -381,6 +578,7 @@ class CompanySessionManager {
       companyName: session.companyName,
       isSystem: session.isSystem,
       version: session.version,
+      allowedCompanyIds: allowedCompanyIds,
     );
 
     await StorageService().saveSession(updated);
@@ -426,7 +624,9 @@ class CompanySessionManager {
           return companies.cast<Map<String, dynamic>>();
         }
       }
-    } catch (e) {}
+    } catch (_) {
+      // The selector shows no companies, as for a user who has none.
+    }
 
     return [];
   }
@@ -491,12 +691,12 @@ class CompanySessionManager {
     if (selectedCompany != null) {
       ctx['company_id'] = selectedCompany;
 
-      List<int> finalAllowed = [...(allowed ?? [])];
-      if (!finalAllowed.contains(selectedCompany)) {
-        finalAllowed.add(selectedCompany);
-      }
-
-      ctx['allowed_company_ids'] = <int>{...finalAllowed}.toList();
+      /// Odoo's `env.company` resolves to `allowed_company_ids[0]` — NOT
+      /// `context['company_id']` — so the selected company must be placed
+      /// first, or company-scoped checks (e.g. hr.employee lookups) will
+      /// silently run against whichever company happened to be first.
+      final rest = <int>{...allowed}..remove(selectedCompany);
+      ctx['allowed_company_ids'] = <int>[selectedCompany, ...rest];
     }
 
     kwargs['context'] = ctx;
@@ -547,12 +747,19 @@ class CompanySessionManager {
 
       if (password.isEmpty) return false;
 
-      return await loginAndSaveSession(
-        serverUrl: url,
-        database: database,
-        userLogin: userLogin,
-        password: password,
-      );
+      try {
+        return await loginAndSaveSession(
+          serverUrl: url,
+          database: database,
+          userLogin: userLogin,
+          password: password,
+        );
+      } on Exception catch (e) {
+        // A second-factor account cannot be re-authenticated from the saved
+        // password alone; report "not refreshed" instead of failing the caller.
+        if (isTwoFactorRequiredError(e)) return false;
+        rethrow;
+      }
     } finally {
       _isRefreshing = false;
     }
@@ -602,7 +809,12 @@ class CompanySessionManager {
     _client = null;
 
     try {
-      _client = OdooClient(url, sessionId: odooSession);
+      _client = OdooClient(
+        url,
+        sessionId: odooSession,
+        httpClient: OdooUserAgentClient(),
+      );
+      _clientFingerprint = await _storedIdentity();
 
       _cachedSession = SessionModel(
         sessionId: cleanSessionId,
@@ -624,6 +836,7 @@ class CompanySessionManager {
       _onSessionUpdated?.call(_cachedSession!);
     } catch (e) {
       _client = null;
+      _clientFingerprint = null;
       _cachedSession = null;
     }
   }
@@ -638,6 +851,19 @@ class CompanySessionManager {
     if (prefs.containsKey('odoo_session_id_raw')) {
       await initializeFromBrowserSession();
       if (_client != null) return _client!;
+    }
+
+    final identity = await _storedIdentity();
+
+    /// A cached client carries the cookie of whoever it was built for. If the
+    /// stored identity has moved on — account switch, re-login, refreshed
+    /// session — reusing it would send the *previous* user's credentials, so
+    /// drop it before the reuse check below.
+    if (_clientFingerprint != null && _clientFingerprint != identity) {
+      _client?.close();
+      _client = null;
+      _clientFingerprint = null;
+      _lastAuthTime = null;
     }
 
     /// Reuse cached client if still valid.
@@ -655,7 +881,7 @@ class CompanySessionManager {
 
       final prefs = await SharedPreferences.getInstance();
       final db = prefs.getString('database') ?? '';
-      final sessionId = prefs.getString('sessionId') ?? '';
+      final sessionId = await SessionStore.current();
       final serverVersion = prefs.getString('serverVersion') ?? '';
       final userLang = prefs.getString('userLang') ?? '';
       final allowedCompaniesStringList =
@@ -679,39 +905,293 @@ class CompanySessionManager {
         allowedCompanies: allowedCompanies,
       );
 
-      final client = OdooClient(url, sessionId: session);
+      final client = OdooClient(
+        url,
+        sessionId: session,
+        httpClient: OdooUserAgentClient(),
+      );
 
       _client = client;
+      _clientFingerprint = identity;
       _lastAuthTime = DateTime.now();
       return client;
     } on NoInternetException {
-      final client = OdooClient(url);
-      _client = client;
-      return client;
+      return _unauthenticatedClient(url);
     } on ServerUnreachableException {
-      final client = OdooClient(url);
-      _client = client;
-      return client;
+      return _unauthenticatedClient(url);
     }
   }
 
-  /// Executes RPC call with automatic session recovery.
+  /// Client used while the server is unreachable.
+  ///
+  /// It carries no session, so it must never be mistaken for a live one: the
+  /// fingerprint and auth time are cleared so the next call rebuilds an
+  /// authenticated client instead of reusing this one.
+  static OdooClient _unauthenticatedClient(String url) {
+    final client = OdooClient(url, httpClient: OdooUserAgentClient());
+    _client = client;
+    _clientFingerprint = null;
+    _lastAuthTime = null;
+    return client;
+  }
+
+  /// Runs [action] with the active session.
+  ///
+  /// A failure that looks like a dead session is settled by asking the server
+  /// ([_sessionStillValid]) rather than by signing in again with the saved
+  /// password. A session the user or the server ended (Odoo's Preferences →
+  /// Devices → Log out, a password change, `db_name` moving to another
+  /// database) has to stay ended, as it does in the browser:
+  /// - the session is gone: the app signs out and opens login
+  ///   ([onSessionEnded]), and the call throws [SessionEndedException];
+  /// - the server cannot be reached: the error is thrown as it is, and the
+  ///   user stays signed in;
+  /// - the session holds: the call is retried once.
   static Future<T> callWithSession<T>(
     Future<T> Function(OdooClient client) action,
   ) async {
     final client = await getClientEnsured();
+    // Read before the call: `odoo_rpc` clears the client's id itself when
+    // Odoo answers that the session expired.
+    final sessionId = client.sessionId?.id ?? '';
     try {
-      return await action(client);
+      final result = await action(client);
+      await _persistRotatedSessionId(client);
+      return result;
     } catch (e) {
       if (e is NoInternetException || e is ServerUnreachableException) rethrow;
-      if (_isAuthError(e)) {
-        final refreshed = await refreshSession();
-        if (refreshed) {
-          final newClient = await getClientEnsured();
-          return await action(newClient);
-        }
+      // Never retried: signing in again would only meet the same expired
+      // database.
+      if (e is DatabaseExpiredException) rethrow;
+      if (!_mayBeEndedSession(e)) {
+        // The response that failed may still have carried the rotated cookie.
+        // Not so for a dead session: its cookie is a new, anonymous one.
+        await _persistRotatedSessionId(client);
+        rethrow;
       }
-      rethrow;
+      // A client built while the server was unreachable carries no session,
+      // so its failure says nothing about the user's session.
+      if (sessionId.isEmpty) rethrow;
+      if (!await _checkSessionOnce(sessionId)) {
+        await _endSession();
+        throw SessionEndedException();
+      }
+      if (!_hasSession(client) && identical(client, _client)) {
+        // Still valid, but the client dropped its id: build it again.
+        _client = null;
+        _clientFingerprint = null;
+        _lastAuthTime = null;
+      }
+      final retry = await getClientEnsured();
+      final result = await action(retry);
+      await _persistRotatedSessionId(retry);
+      return result;
+    }
+  }
+
+  /// Called once the server has ended the active session, to sign the user
+  /// out and show the login screen. Registered by the app at start-up.
+  static Future<void> Function()? onSessionEnded;
+
+  /// Set while [withoutEndingSession] runs.
+  static int _quietDepth = 0;
+
+  /// Shared in-flight check, so concurrent failures ask the server once.
+  static Future<bool>? _check;
+
+  /// Shared in-flight sign-out, so concurrent failures sign out once.
+  static Future<void>? _ending;
+
+  /// Runs [body] without signing out when a session turns out to be ended:
+  /// the call still throws [SessionEndedException], and [body] decides.
+  ///
+  /// For the account switcher, which tries a saved account's session and
+  /// rolls back to the previous account when it is gone.
+  static Future<T> withoutEndingSession<T>(Future<T> Function() body) async {
+    _quietDepth++;
+    try {
+      return await body();
+    } finally {
+      _quietDepth--;
+    }
+  }
+
+  /// Asks the server whether the active session still holds, and signs out
+  /// if it does not.
+  ///
+  /// For moments with no call to fail, such as the app coming back to the
+  /// foreground after the user logged the device out in Odoo. An unreachable
+  /// server, or no one signed in, changes nothing.
+  static Future<void> verifySession() async {
+    try {
+      if (await getCurrentSession() == null) return;
+      final sessionId = await liveSessionId();
+      if (sessionId.isEmpty) return;
+      if (!await _checkSessionOnce(sessionId)) await _endSession();
+    } catch (_) {
+      // Unreachable is not ended; the next call will tell.
+    }
+  }
+
+  /// Whether [e] is what Odoo answers a session it no longer has: its
+  /// session-expired fault, or an HTML page where JSON was due (its login
+  /// page, or a 404 once `db_name` has moved the server to another database).
+  static bool _mayBeEndedSession(Object e) =>
+      e is OdooSessionExpiredException ||
+      e is FormatException ||
+      _isAuthError(e);
+
+  static bool _hasSession(OdooClient client) =>
+      (client.sessionId?.id ?? '').isNotEmpty;
+
+  static Future<bool> _checkSessionOnce(String sessionId) => _check ??=
+      _sessionStillValid(sessionId).whenComplete(() => _check = null);
+
+  /// Asks Odoo who [sessionId] belongs to.
+  ///
+  /// Throws when the server cannot be reached; any answer that is not the
+  /// signed-in user's live session means the session is gone.
+  static Future<bool> _sessionStillValid(String sessionId) async {
+    final prefs = await SharedPreferences.getInstance();
+    final url = prefs.getString('url') ?? '';
+    final client = OdooClient(
+      url,
+      sessionId: _bareSession(sessionId, prefs.getString('database') ?? ''),
+      httpClient: OdooUserAgentClient(),
+    );
+    try {
+      final info = await client.callRPC(
+        '/web/session/get_session_info',
+        'call',
+        <String, dynamic>{},
+      );
+      final uid = info is Map ? info['uid'] : null;
+      final userId = (await getCurrentSession())?.userId;
+      return uid is int && uid > 0 && uid == userId;
+    } on OdooException {
+      return false;
+    } on FormatException {
+      return false;
+    } finally {
+      client.close();
+    }
+  }
+
+  /// An [OdooSession] carrying only what a request needs: its id.
+  static OdooSession _bareSession(String sessionId, String database) =>
+      OdooSession(
+        id: sessionId,
+        userId: 0,
+        partnerId: 0,
+        userLogin: '',
+        userName: '',
+        userLang: '',
+        userTz: '',
+        isSystem: false,
+        dbName: database,
+        serverVersion: '',
+        companyId: 0,
+        allowedCompanies: const [],
+      );
+
+  static Future<void> _endSession() {
+    if (_quietDepth > 0) return Future.value();
+    return _ending ??= Future(() async {
+      await onSessionEnded?.call();
+    }).whenComplete(() => _ending = null);
+  }
+
+  /// Ends [sessionId] on the server at [url]. Best effort: the local sign-out
+  /// is what signs the user out, so this never throws.
+  static Future<void> endServerSession({
+    required String url,
+    required String database,
+    required String sessionId,
+  }) async {
+    if (url.isEmpty || sessionId.isEmpty) return;
+    final client = OdooClient(
+      url,
+      sessionId: _bareSession(sessionId, database),
+      httpClient: OdooUserAgentClient(),
+    );
+    try {
+      await client.destroySession().timeout(const Duration(seconds: 10));
+    } catch (_) {
+    } finally {
+      client.close();
+    }
+  }
+
+  /// The id the server accepts for the active session now: the live client's
+  /// when it belongs to the stored account, else the stored one.
+  static Future<String> liveSessionId() async {
+    final stored = await SessionStore.current();
+    final client = _client;
+    if (client != null &&
+        _clientFingerprint != null &&
+        _clientFingerprint == await _storedIdentity()) {
+      final live = client.sessionId?.id ?? '';
+      if (live.isNotEmpty) return live;
+    }
+    return stored;
+  }
+
+  /// Stores the session id the server rotated to, so the next client built
+  /// from local storage keeps a session Odoo still honours.
+  ///
+  /// Odoo 19 and 20 swap the `session_id` cookie of a logged-in session every
+  /// three hours (`SESSION_ROTATION_INTERVAL`, `Session.rotate(soft=True)`),
+  /// answering the first request after that with a new `Set-Cookie`, and stop
+  /// accepting the old id two minutes later (`SESSION_DELETION_TIMER`). The
+  /// [OdooClient] picks the new id up, but clients are rebuilt from the stored
+  /// one every few minutes, so without this the stored id goes dead — silently
+  /// recoverable for password accounts (a re-login), fatal for 2FA accounts,
+  /// which cannot re-login without a code. Odoo 17 and 18 never rotate, so
+  /// there the ids always match and this is a no-op.
+  ///
+  /// Never throws: the call that triggered it must not fail because of it.
+  static Future<void> _persistRotatedSessionId(OdooClient client) async {
+    try {
+      final liveId = client.sessionId?.id ?? '';
+      if (liveId.isEmpty || !identical(client, _client)) return;
+
+      final prefs = await SharedPreferences.getInstance();
+      final storedId = await SessionStore.current();
+      if (storedId.isEmpty || storedId == liveId) return;
+
+      /// The account may have been switched while the request was in flight;
+      /// only the one this client was built for may have its id replaced.
+      if (_clientFingerprint != await _storedIdentity()) return;
+
+      await SessionStore.saveCurrent(liveId);
+      await StorageService().updateAccountSessionId(
+        url: prefs.getString('url') ?? '',
+        database: prefs.getString('database') ?? '',
+        userLogin: prefs.getString('userLogin') ?? '',
+        sessionId: liveId,
+      );
+      _clientFingerprint = await _storedIdentity();
+
+      final cached = _cachedSession;
+      if (cached != null && cached.sessionId == storedId) {
+        _cachedSession = SessionModel(
+          sessionId: liveId,
+          userName: cached.userName,
+          userLogin: cached.userLogin,
+          userId: cached.userId,
+          serverVersion: cached.serverVersion,
+          userLang: cached.userLang,
+          partnerId: cached.partnerId,
+          userTimezone: cached.userTimezone,
+          companyId: cached.companyId,
+          companyName: cached.companyName,
+          isSystem: cached.isSystem,
+          version: cached.version,
+          allowedCompanyIds: cached.allowedCompanyIds,
+        );
+      }
+    } catch (_) {
+      // The stored id stays; a later call stores the rotated one.
     }
   }
 

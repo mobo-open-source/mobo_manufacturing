@@ -1,11 +1,14 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/cupertino.dart';
-import 'package:dropdown_search/dropdown_search.dart';
 import 'package:loading_animation_widget/loading_animation_widget.dart';
 import '../../../../../../globals.dart';
+import '../../../../../../shared/widgets/edit_dropdown_field.dart';
+import '../../../../../../shared/widgets/field_label.dart';
 
 import '../../../models/product.dart';
 import '../../../models/stock_move.dart';
+import 'mo_dialog_kit.dart';
+import '../../../../../../shared/widgets/dialog_heading.dart';
+import '../../../../../../shared/widgets/mobo/mobo_theme.dart';
 
 /// Dialog for editing an existing component/product line (stock move) in a Manufacturing Order.
 ///
@@ -29,6 +32,10 @@ class EditProductLineDialog extends StatefulWidget {
   /// Callback when user wants to delete this line
   final Function() onDelete;
 
+  /// Opens the line's lot/serial numbers. Offered for tracked components,
+  /// whose consumed quantity comes from those lots rather than being typed.
+  final VoidCallback? onManageLots;
+
   const EditProductLineDialog({
     super.key,
     required this.product,
@@ -37,6 +44,7 @@ class EditProductLineDialog extends StatefulWidget {
     required this.isDraft,
     required this.onSave,
     required this.onDelete,
+    this.onManageLots,
   });
 
   @override
@@ -61,26 +69,97 @@ class _EditProductLineDialogState extends State<EditProductLineDialog> {
     selectedMoName = widget.product.productId?[1];
   }
 
+  /// Whether any field actually differs from the stock move this dialog
+  /// opened with — Save stays disabled until something has, so a no-op edit
+  /// can't dispatch a pointless write.
+  bool get _hasChanges {
+    final currentToConsume =
+        double.tryParse(qtyToConsumeController.text.trim()) ??
+        widget.product.toConsume;
+    if (selectedMo != widget.product.productId?[0]) return true;
+    if (currentToConsume != widget.product.toConsume) return true;
+    if (!widget.isDraft && !_isTracked) {
+      final currentQty =
+          double.tryParse(qtyController.text.trim()) ?? widget.product.quantity;
+      if (currentQty != widget.product.quantity) return true;
+    }
+    return false;
+  }
+
+  /// Whether the required fields hold valid values — a product, and a "To
+  /// Consume" quantity greater than zero. Without this, clearing the
+  /// quantity to empty/zero still counted as "a change" and left Save
+  /// enabled with an invalid value.
+  bool get _isValid {
+    if (selectedMo == null) return false;
+    final toConsume = double.tryParse(qtyToConsumeController.text.trim());
+    return toConsume != null && toConsume > 0;
+  }
+
+  bool get _canSave => _isValid && _hasChanges;
+
+  /// A lot/serial-tracked component is consumed through its lot lines (as in
+  /// Odoo 17, where its Quantity is read-only), so the quantity is not typed.
+  bool get _isTracked => widget.product.isTracked;
+
+  /// 3 rather than 3.0, 2.5 as is.
+  static String _plain(double value) => value == value.roundToDouble()
+      ? value.toStringAsFixed(0)
+      : value.toString();
+
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     return AlertDialog(
-      backgroundColor: isDark ? Colors.grey[800] : Colors.white,
+      backgroundColor: MoboTheme.surface(isDark),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-      title: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Expanded(
-            child: Text(
-              'Edit Product Line',
-              style: TextStyle(
-                fontWeight: FontWeight.bold,
-                fontSize: 18,
-                color: isDark ? Colors.white : Colors.black,
+      // AlertDialog's default `insetPadding` (40px each side) was capping
+      // this dialog's width below what `content`'s own `width` below asks
+      // for, making it render noticeably narrower than the rest of the
+      // app's dialogs.
+      insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
+      titlePadding: EdgeInsets.zero,
+      title: DialogHeading(
+        padding: const EdgeInsets.fromLTRB(24, 24, 24, 0),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Expanded(
+              child: Text(
+                'Edit Product Line',
+                style: TextStyle(
+                  fontWeight: FontWeight.bold,
+                  fontSize: 18,
+                  color: isDark ? Colors.white : Colors.black,
+                ),
               ),
             ),
-          ),
-        ],
+            // Same close icon as the other MO dialogs (`MoAlertDialog`). Held
+            // back while a save or delete is under way, which closes the dialog
+            // itself.
+            SizedBox(
+              width: 28,
+              height: 28,
+              child: Theme(
+                data: Theme.of(context).copyWith(
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                child: IconButton(
+                  tooltip: 'Close',
+                  onPressed: isLoading
+                      ? null
+                      : () => Navigator.of(context).pop(),
+                  padding: EdgeInsets.zero,
+                  icon: Icon(
+                    Icons.close,
+                    size: 20,
+                    color: MoDialogStyle.muted(isDark),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
       content: SizedBox(
         // Dynamic height: larger when error is shown or when Quantity field is visible
@@ -88,8 +167,11 @@ class _EditProductLineDialogState extends State<EditProductLineDialog> {
             ? MediaQuery.of(context).size.height * 0.32
             : (widget.isDraft
                   ? MediaQuery.of(context).size.height * 0.23
-                  : MediaQuery.of(context).size.height * 0.30),
-        width: MediaQuery.of(context).size.width * 0.95,
+                  : (_isTracked
+                        // Room for the lot/serial block and its button.
+                        ? MediaQuery.of(context).size.height * 0.5
+                        : MediaQuery.of(context).size.height * 0.30)),
+        width: MediaQuery.of(context).size.width * 0.9,
         child: Stack(
           children: [
             SingleChildScrollView(
@@ -102,33 +184,21 @@ class _EditProductLineDialogState extends State<EditProductLineDialog> {
                   Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        "Product",
+                      FieldLabel(
+                        text: "Product",
+                        isRequired: true,
                         style: TextStyle(
                           fontWeight: FontWeight.w500,
                           color: isDark ? Colors.white60 : Colors.black87,
                         ),
                       ),
                       const SizedBox(height: 5),
-                      DropdownSearch<Map<String, dynamic>>(
-                        popupProps: PopupProps.menu(
-                          showSearchBox: true,
-                          searchFieldProps: TextFieldProps(
-                            style: TextStyle(fontWeight: FontWeight.w500),
-                            decoration: InputDecoration(
-                              hintText: "Search Product",
-                              hintStyle: TextStyle(
-                                fontWeight: FontWeight.w500,
-                                color: isDark ? Colors.white : Colors.black,
-                              ),
-                              prefixIcon: Icon(Icons.search),
-                              border: OutlineInputBorder(),
-                            ),
-                          ),
-                        ),
+                      EditDropdownField(
+                        fieldName: 'Product',
+                        idNotNameShow: true,
+                        isFieldEdit: true,
                         items: widget.products.map((p) => p.toJson()).toList(),
-                        itemAsString: (item) => item?['name'] ?? '',
-                        selectedItem: widget.products
+                        value: widget.products
                             .firstWhere(
                               (element) => element.id == selectedMo,
                               orElse: () => Product(id: 0, name: ''),
@@ -140,48 +210,6 @@ class _EditProductLineDialogState extends State<EditProductLineDialog> {
                             selectedMoName = value?['name'];
                           });
                         },
-                        dropdownDecoratorProps: DropDownDecoratorProps(
-                          dropdownSearchDecoration: InputDecoration(
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 8,
-                            ),
-                            hintText: "Select Product",
-                            hintStyle: TextStyle(
-                              fontWeight: FontWeight.w500,
-                              color: isDark ? Colors.white60 : Colors.black87,
-                            ),
-                            prefixIcon: Icon(
-                              Icons.inventory_2,
-                              color: isDark
-                                  ? Colors.grey[400]
-                                  : Colors.grey[500],
-                            ),
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(8),
-                            ),
-                            enabledBorder: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(8),
-                              borderSide: BorderSide(
-                                color: isDark
-                                    ? Colors.white24
-                                    : Colors.transparent,
-                                width: 1.5,
-                              ),
-                            ),
-                            focusedBorder: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(8),
-                              borderSide: BorderSide(
-                                color: isDark
-                                    ? Colors.white
-                                    : AppStyle.primaryColor,
-                                width: 2,
-                              ),
-                            ),
-                          ),
-                        ),
-                        validator: (value) =>
-                            value == null ? 'Please select a product' : null,
                       ),
                     ],
                   ),
@@ -191,8 +219,9 @@ class _EditProductLineDialogState extends State<EditProductLineDialog> {
                   Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        "To Consume QTY",
+                      FieldLabel(
+                        text: "To Consume QTY",
+                        isRequired: true,
                         style: TextStyle(
                           fontWeight: FontWeight.w500,
                           color: isDark ? Colors.white60 : Colors.black87,
@@ -201,49 +230,83 @@ class _EditProductLineDialogState extends State<EditProductLineDialog> {
                       const SizedBox(height: 5),
                       TextField(
                         controller: qtyToConsumeController,
-                        decoration: InputDecoration(
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 8,
-                          ),
-                          hintText: 'Add Consume QTY',
-                          hintStyle: TextStyle(
-                            fontWeight: FontWeight.w500,
-                            color: isDark ? Colors.white60 : Colors.black87,
-                          ),
-                          prefixIcon: Icon(
-                            Icons.format_list_numbered,
-                            color: isDark ? Colors.grey[400] : Colors.grey[500],
-                          ),
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          enabledBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(8),
-                            borderSide: BorderSide(
-                              color: isDark
-                                  ? Colors.white24
-                                  : Colors.transparent,
-                              width: 1.5,
-                            ),
-                          ),
-                          focusedBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(8),
-                            borderSide: BorderSide(
-                              color: isDark
-                                  ? Colors.white
-                                  : AppStyle.primaryColor,
-                              width: 2,
-                            ),
-                          ),
+                        onChanged: (_) => setState(() {}),
+                        style: moFieldTextStyle(context),
+                        decoration: moFieldDecoration(
+                          context,
+                          hint: 'Add Consume QTY',
                         ),
                         keyboardType: TextInputType.number,
                       ),
                     ],
                   ),
 
+                  // ─── Lot/Serial Numbers (tracked components) ─────────────────
+                  if (!widget.isDraft && _isTracked) ...[
+                    const SizedBox(height: 16),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          widget.product.isSerialTracked
+                              ? 'Serial Numbers'
+                              : 'Lot/Serial Numbers',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w500,
+                            color: isDark ? Colors.white60 : Colors.black87,
+                          ),
+                        ),
+                        const SizedBox(height: 5),
+                        Text(
+                          '${widget.product.lotIds.length} selected · '
+                          'Consumed ${_plain(widget.product.quantity ?? 0)}',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w600,
+                            color: isDark ? Colors.white : Colors.black87,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          'The consumed quantity follows the lot/serial '
+                          'numbers chosen for this component.',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: isDark ? Colors.white54 : Colors.black45,
+                          ),
+                        ),
+                        if (widget.onManageLots != null) ...[
+                          const SizedBox(height: 10),
+                          SizedBox(
+                            width: double.infinity,
+                            child: OutlinedButton.icon(
+                              onPressed: () {
+                                Navigator.of(context).pop();
+                                widget.onManageLots!();
+                              },
+                              icon: const Icon(
+                                Icons.qr_code_2_rounded,
+                                size: 18,
+                              ),
+                              label: const Text(
+                                'Manage lot/serial numbers',
+                                style: TextStyle(fontWeight: FontWeight.w600),
+                              ),
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: AppStyle.primaryColor,
+                                side: BorderSide(color: AppStyle.primaryColor),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ],
+
                   // ─── Produced Quantity (only when not draft) ──────────────────
-                  if (!widget.isDraft) ...[
+                  if (!widget.isDraft && !_isTracked) ...[
                     const SizedBox(height: 16),
                     Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -258,43 +321,11 @@ class _EditProductLineDialogState extends State<EditProductLineDialog> {
                         const SizedBox(height: 5),
                         TextField(
                           controller: qtyController,
-                          decoration: InputDecoration(
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 8,
-                            ),
-                            hintText: 'Quantity',
-                            hintStyle: TextStyle(
-                              fontWeight: FontWeight.w500,
-                              color: isDark ? Colors.white60 : Colors.black87,
-                            ),
-                            prefixIcon: Icon(
-                              Icons.format_list_numbered,
-                              color: isDark
-                                  ? Colors.grey[400]
-                                  : Colors.grey[500],
-                            ),
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(8),
-                            ),
-                            enabledBorder: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(8),
-                              borderSide: BorderSide(
-                                color: isDark
-                                    ? Colors.white24
-                                    : Colors.transparent,
-                                width: 1.5,
-                              ),
-                            ),
-                            focusedBorder: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(8),
-                              borderSide: BorderSide(
-                                color: isDark
-                                    ? Colors.white
-                                    : AppStyle.primaryColor,
-                                width: 2,
-                              ),
-                            ),
+                          onChanged: (_) => setState(() {}),
+                          style: moFieldTextStyle(context),
+                          decoration: moFieldDecoration(
+                            context,
+                            hint: 'Quantity',
                           ),
                           keyboardType: TextInputType.number,
                         ),
@@ -322,8 +353,8 @@ class _EditProductLineDialogState extends State<EditProductLineDialog> {
               Container(
                 alignment: Alignment.center,
                 padding: const EdgeInsets.all(16),
-                child: LoadingAnimationWidget.fourRotatingDots(
-                  color: isDark ? Colors.white : AppStyle.primaryColor,
+                child: LoadingAnimationWidget.staggeredDotsWave(
+                  color: AppStyle.primaryColor,
                   size: 50,
                 ),
               ),
@@ -352,15 +383,13 @@ class _EditProductLineDialogState extends State<EditProductLineDialog> {
                   'Delete',
                   style: TextStyle(
                     fontWeight: FontWeight.bold,
-                    color: isDark ? Colors.white : AppStyle.primaryColor,
+                    color: AppStyle.primaryColor,
                   ),
                 ),
                 style: OutlinedButton.styleFrom(
-                  foregroundColor: isDark ? Colors.white : Colors.black87,
-                  backgroundColor: isDark ? Colors.grey[800] : Colors.white,
-                  side: BorderSide(
-                    color: isDark ? Colors.white : AppStyle.primaryColor,
-                  ),
+                  foregroundColor: AppStyle.primaryColor,
+                  backgroundColor: Colors.transparent,
+                  side: BorderSide(color: AppStyle.primaryColor),
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(8.0),
                   ),
@@ -370,49 +399,57 @@ class _EditProductLineDialogState extends State<EditProductLineDialog> {
             const SizedBox(width: 10),
 
             // ─── Save Button ───────────────────────────────────────────────
+            // Disabled until a product is picked AND at least one field
+            // actually differs from the stock move this dialog opened with.
             Expanded(
               child: ElevatedButton.icon(
-                onPressed: () async {
-                  final enteredQty =
-                      double.tryParse(qtyController.text.trim()) ?? 0.0;
-                  final enteredToConsumeQty =
-                      double.tryParse(qtyToConsumeController.text.trim()) ??
-                      0.0;
-                  if (selectedMo == null) {
-                    setState(() {
-                      errorMessage = "Please select a product.";
-                    });
-                    return;
-                  }
-                  setState(() {
-                    isLoading = true;
-                    errorMessage = '';
-                  });
-                  widget.onSave(
-                    selectedMo!,
-                    selectedMoName ?? 'Unnamed',
-                    enteredQty,
-                    enteredToConsumeQty,
-                  );
-                  if (context.mounted) {
-                    Navigator.of(context).pop();
-                  }
-                  setState(() {
-                    isLoading = false;
-                  });
-                },
+                onPressed: !_canSave
+                    ? null
+                    : () async {
+                        // Re-checked here rather than trusting `_canSave` from this
+                        // closure's creation time — a rapid clear-then-tap can null
+                        // the selection in between, and a bare `!` on that crashes.
+                        final productId = selectedMo;
+                        if (productId == null) return;
+
+                        final enteredQty =
+                            double.tryParse(qtyController.text.trim()) ?? 0.0;
+                        final enteredToConsumeQty =
+                            double.tryParse(
+                              qtyToConsumeController.text.trim(),
+                            ) ??
+                            0.0;
+                        setState(() {
+                          isLoading = true;
+                          errorMessage = '';
+                        });
+                        widget.onSave(
+                          productId,
+                          selectedMoName ?? 'Unnamed',
+                          enteredQty,
+                          enteredToConsumeQty,
+                        );
+                        if (context.mounted) {
+                          Navigator.of(context).pop();
+                        }
+                        setState(() {
+                          isLoading = false;
+                        });
+                      },
                 label: Text(
-                  'SAVE',
+                  'Save',
                   style: TextStyle(
                     fontWeight: FontWeight.bold,
-                    color: isDark ? Colors.black : Colors.white,
+                    color: Colors.white,
                   ),
                 ),
                 style: ElevatedButton.styleFrom(
-                  backgroundColor: isDark
-                      ? Colors.white
-                      : AppStyle.primaryColor,
+                  backgroundColor: AppStyle.primaryColor,
                   foregroundColor: Colors.white,
+                  disabledBackgroundColor: MoboTheme.disabledButtonFillOn(
+                    isDark,
+                  ),
+                  disabledForegroundColor: MoboTheme.disabledButtonText,
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(10),
                   ),

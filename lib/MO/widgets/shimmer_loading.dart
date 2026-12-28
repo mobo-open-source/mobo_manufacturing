@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:shimmer/shimmer.dart';
+import '../../shared/widgets/skeleton.dart';
 
 /// Shimmer placeholder for MO list loading state
 class ManufacturingOrderShimmer extends StatelessWidget {
@@ -7,13 +8,12 @@ class ManufacturingOrderShimmer extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
     return ListView.builder(
       itemCount: 20,
       itemBuilder: (context, index) {
         return Shimmer.fromColors(
-          baseColor: isDark?Color(0xFF2A2A2A):Colors.grey[300]!,
-          highlightColor: Colors.grey[100]!,
+          baseColor: ShimmerPalette.base(context),
+          highlightColor: ShimmerPalette.highlight(context),
           child: Card(
             margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
             shape: RoundedRectangleBorder(

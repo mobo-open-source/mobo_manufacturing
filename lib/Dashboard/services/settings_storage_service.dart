@@ -1,5 +1,7 @@
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../LoginPage/services/odoo_server_database.dart';
+
 /// Service class responsible for handling local app settings storage.
 ///
 /// Uses SharedPreferences for persistent key-value storage.
@@ -32,7 +34,8 @@ class SettingsStorageService {
   /// Parameters:
   /// - [key]: Storage key
   /// - [value]: String value to store
-  Future<void> setString(String key, String value) async => await _prefs.setString(key, value);
+  Future<void> setString(String key, String value) async =>
+      await _prefs.setString(key, value);
 
   /// Retrieves a stored string value.
   ///
@@ -47,7 +50,8 @@ class SettingsStorageService {
   /// Parameters:
   /// - [key]: Storage key
   /// - [value]: Integer value to store
-  Future<void> setInt(String key, int value) async => await _prefs.setInt(key, value);
+  Future<void> setInt(String key, int value) async =>
+      await _prefs.setInt(key, value);
 
   /// Retrieves a stored integer value.
   ///
@@ -62,7 +66,8 @@ class SettingsStorageService {
   /// Parameters:
   /// - [key]: Storage key
   /// - [value]: Double value to store
-  Future<void> setDouble(String key, double value) async => await _prefs.setDouble(key, value);
+  Future<void> setDouble(String key, double value) async =>
+      await _prefs.setDouble(key, value);
 
   /// Retrieves a stored double value.
   ///
@@ -94,6 +99,6 @@ class SettingsStorageService {
   ///
   /// Warning: This removes all locally stored app data.
   Future<void> clearAll() async {
-    await _prefs.clear();
+    await OdooServerDatabase.clearPreferencesKeepingDatabases(_prefs);
   }
 }

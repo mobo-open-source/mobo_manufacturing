@@ -1,14 +1,16 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
-import 'package:loading_animation_widget/loading_animation_widget.dart';
-import '../../../../globals.dart';
 import 'package:hugeicons/hugeicons.dart';
 import '../bloc/product_move/product_move_bloc.dart';
 import '../bloc/product_move/product_move_event.dart';
 import '../bloc/product_move/product_move_state.dart';
 import '../models/stock_move.dart';
 import '../widgets/status_product_move_chip.dart';
+import '../../../widgets/mo_page_error.dart';
+import '../../../widgets/shimmer_table_loading.dart';
+import '../widgets/mo_table_card.dart';
 import 'package:intl/intl.dart';
+import '../../../../shared/widgets/safe_scaffold.dart';
 
 /// Full-screen page displaying inventory/stock move history for a Manufacturing Order (MO).
 ///
@@ -46,7 +48,7 @@ class ProductMovePage extends StatelessWidget {
       create: (_) =>
           ProductMoveBloc(moItem: moItem, moveProducts: moveProducts)
             ..add(LoadProductMoveEvent()),
-      child: Scaffold(
+      child: SafeScaffold(
         backgroundColor: isDark ? Colors.grey[900] : Colors.grey[50],
         appBar: AppBar(
           elevation: 0,
@@ -74,179 +76,108 @@ class ProductMovePage extends StatelessWidget {
         body: BlocBuilder<ProductMoveBloc, ProductMoveState>(
           builder: (context, state) {
             if (state is ProductMoveLoading) {
-              return Center(
-                child: LoadingAnimationWidget.fourRotatingDots(
-                  color: isDark ? Colors.white : AppStyle.primaryColor,
-                  size: 50,
-                ),
-              );
+              return const MoTablePageShimmer(columns: 5);
             } else if (state is ProductMoveError) {
-              return Center(child: Text('Error: ${state.message}'));
+              return MoPageError(state.message);
             } else if (state is ProductMoveLoaded) {
               return SingleChildScrollView(
-                padding: const EdgeInsets.all(16),
-                scrollDirection: Axis.horizontal,
-                child: DataTable(
-                  // ─── Table Columns ────────────────────────────────────────────
-                  columns: [
-                    DataColumn(
-                      label: Text(
-                        'Date',
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: isDark ? Colors.white : Colors.black,
-                        ),
-                      ),
-                    ),
-                    DataColumn(
-                      label: Text(
-                        'Reference',
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: isDark ? Colors.white : Colors.black,
-                        ),
-                      ),
-                    ),
-                    DataColumn(
-                      label: Text(
-                        'Product',
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: isDark ? Colors.white : Colors.black,
-                        ),
-                      ),
-                    ),
-                    DataColumn(
-                      label: Text(
-                        'Lot/Serial Number',
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: isDark ? Colors.white : Colors.black,
-                        ),
-                      ),
-                    ),
-                    DataColumn(
-                      label: Text(
-                        'From',
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: isDark ? Colors.white : Colors.black,
-                        ),
-                      ),
-                    ),
-                    DataColumn(
-                      label: Text(
-                        'To',
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: isDark ? Colors.white : Colors.black,
-                        ),
-                      ),
-                    ),
-                    DataColumn(
-                      label: Text(
-                        'Quantity',
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: isDark ? Colors.white : Colors.black,
-                        ),
-                      ),
-                    ),
-                    DataColumn(
-                      label: Text(
-                        'Status',
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: isDark ? Colors.white : Colors.black,
-                        ),
-                      ),
-                    ),
-                  ],
+                child: MoTableCard(
+                  title: 'Inventory Moves',
+                  child: buildCleanDataTable(
+                    isDark: isDark,
+                    columns: const [
+                      DataColumn(label: Text('Date')),
+                      DataColumn(label: Text('Reference')),
+                      DataColumn(label: Text('Product')),
+                      DataColumn(label: Text('Lot/Serial Number')),
+                      DataColumn(label: Text('From')),
+                      DataColumn(label: Text('To')),
+                      DataColumn(label: Text('Quantity')),
+                      DataColumn(label: Text('Status')),
+                    ],
 
-                  // ─── Table Rows ───────────────────────────────────────────────
-                  rows: [
-                    // MO-level produced item row
-                    DataRow(
-                      cells: [
-                        DataCell(Text(formattedDate ?? '-')),
-                        DataCell(Text(moItem[0]['name'] ?? '-')),
-                        DataCell(
-                          Text(
-                            moItem[0]['product_id'] is List
-                                ? (moItem[0]['product_id'][1]?.toString() ??
-                                      '-')
-                                : '-',
-                          ),
-                        ),
-                        DataCell(
-                          Text(
-                            (moItem[0]['lot_producing_id'] is List &&
-                                    moItem[0]['lot_producing_id'].length > 1)
-                                ? moItem[0]['lot_producing_id'][1].toString()
-                                : '-',
-                          ),
-                        ),
-                        DataCell(
-                          Text(
-                            moItem[0]['production_location_id'] is List
-                                ? (moItem[0]['production_location_id']?[1] ??
-                                      '-')
-                                : '-',
-                          ),
-                        ),
-                        DataCell(
-                          Text(
-                            moItem[0]['location_dest_id'] is List
-                                ? (moItem[0]['location_dest_id']?[1] ?? '-')
-                                : '-',
-                          ),
-                        ),
-                        DataCell(
-                          Text(moItem[0]['product_qty']?.toString() ?? '0.00'),
-                        ),
-                        DataCell(buildMoveStatus(moItem[0]["state"], isDark)),
-                      ],
-                    ),
-
-                    // Component move rows (one per stock move)
-                    ...List.generate(moveProducts.length, (index) {
-                      final move = moveProducts[index];
-
-                      List<dynamic>? moveLine;
-                      if (state.moveLines.isNotEmpty &&
-                          state.moveLines.length > index &&
-                          state.moveLines[index] is List &&
-                          (state.moveLines[index] as List).isNotEmpty) {
-                        moveLine = state.moveLines[index] as List;
-                      }
-
-                      // Try to get lot/serial from loaded move lines
-                      String lotName = '-';
-                      if (moveLine != null) {
-                        final line = moveLine.first;
-                        if (line is Map &&
-                            line['lot_id'] is List &&
-                            (line['lot_id'] as List).length > 1) {
-                          lotName = line['lot_id'][1].toString();
-                        }
-                      }
-
-                      return DataRow(
+                    // ─── Table Rows ───────────────────────────────────────────────
+                    rows: [
+                      // MO-level produced item row
+                      DataRow(
                         cells: [
-                          DataCell(Text(formattedDate ?? '-')),
+                          DataCell(Text(formattedDate)),
                           DataCell(Text(moItem[0]['name'] ?? '-')),
-                          DataCell(Text(move.productId?[1] ?? '-')),
-                          DataCell(Text(lotName)),
-                          DataCell(Text(move.locationId?[1] ?? '-')),
-                          DataCell(Text(move.locationDestId?[1] ?? '-')),
                           DataCell(
-                            Text(move.quantity?.toStringAsFixed(2) ?? '0.00'),
+                            Text(
+                              moItem[0]['product_id'] is List
+                                  ? (moItem[0]['product_id'][1]?.toString() ??
+                                        '-')
+                                  : '-',
+                            ),
+                          ),
+                          DataCell(Text(state.producedLot)),
+                          DataCell(
+                            Text(
+                              moItem[0]['production_location_id'] is List
+                                  ? (moItem[0]['production_location_id']?[1] ??
+                                        '-')
+                                  : '-',
+                            ),
+                          ),
+                          DataCell(
+                            Text(
+                              moItem[0]['location_dest_id'] is List
+                                  ? (moItem[0]['location_dest_id']?[1] ?? '-')
+                                  : '-',
+                            ),
+                          ),
+                          DataCell(
+                            Text(
+                              moItem[0]['product_qty']?.toString() ?? '0.00',
+                            ),
                           ),
                           DataCell(buildMoveStatus(moItem[0]["state"], isDark)),
                         ],
-                      );
-                    }),
-                  ],
+                      ),
+
+                      // Component move rows (one per stock move)
+                      ...List.generate(moveProducts.length, (index) {
+                        final move = moveProducts[index];
+
+                        List<dynamic>? moveLine;
+                        if (state.moveLines.isNotEmpty &&
+                            state.moveLines.length > index &&
+                            state.moveLines[index] is List &&
+                            (state.moveLines[index] as List).isNotEmpty) {
+                          moveLine = state.moveLines[index] as List;
+                        }
+
+                        // Try to get lot/serial from loaded move lines
+                        String lotName = '-';
+                        if (moveLine != null) {
+                          final line = moveLine.first;
+                          if (line is Map &&
+                              line['lot_id'] is List &&
+                              (line['lot_id'] as List).length > 1) {
+                            lotName = line['lot_id'][1].toString();
+                          }
+                        }
+
+                        return DataRow(
+                          cells: [
+                            DataCell(Text(formattedDate)),
+                            DataCell(Text(moItem[0]['name'] ?? '-')),
+                            DataCell(Text(move.productId?[1] ?? '-')),
+                            DataCell(Text(lotName)),
+                            DataCell(Text(move.locationId?[1] ?? '-')),
+                            DataCell(Text(move.locationDestId?[1] ?? '-')),
+                            DataCell(
+                              Text(move.quantity?.toStringAsFixed(2) ?? '0.00'),
+                            ),
+                            DataCell(
+                              buildMoveStatus(moItem[0]["state"], isDark),
+                            ),
+                          ],
+                        );
+                      }),
+                    ],
+                  ),
                 ),
               );
             }

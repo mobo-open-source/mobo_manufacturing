@@ -4,21 +4,62 @@ import 'package:mobo_manufacturing_app/Dashboard/services/settings_storage_servi
 import 'package:mobo_manufacturing_app/MO/pages/MoForm/bloc/mo_form/mo_form_bloc.dart';
 import 'package:mobo_manufacturing_app/MO/pages/MoForm/bloc/mo_form/mo_form_event.dart';
 import 'package:mobo_manufacturing_app/MO/pages/MoForm/bloc/mo_form/mo_form_state.dart';
+import 'package:mobo_manufacturing_app/MO/pages/MoForm/models/mo_work_order.dart';
+import 'package:mobo_manufacturing_app/MO/pages/MoForm/models/produce_outcome.dart';
+import 'package:mobo_manufacturing_app/MO/pages/MoForm/models/product.dart';
+import 'package:mobo_manufacturing_app/MO/pages/MoForm/models/stock_move.dart';
+import 'package:mobo_manufacturing_app/MO/pages/MoForm/models/unbuild_outcome.dart';
 import 'package:mobo_manufacturing_app/MO/pages/MoForm/service/mo_form_service.dart';
+import 'package:mobo_manufacturing_app/MO/pages/MoForm/service/mo_production_service.dart';
+import 'package:mobo_manufacturing_app/shared/models/odoo_wizard_action.dart';
 import 'package:mocktail/mocktail.dart';
 
 class MockMoFormService extends Mock implements MoFormService {}
 
+class MockMoProductionService extends Mock implements MoProductionService {}
+
 class MockSettingsStorageService extends Mock
     implements SettingsStorageService {}
+
+/// Stubs every loader the bloc re-reads after an action.
+///
+/// Each action now refreshes the whole screen (header, components, work
+/// orders, scraps, unbuilds) rather than just the part it touched, so a test
+/// only has to stub the call it is actually about; a test that needs different
+/// data stubs that loader again and wins.
+void stubReload(MockMoFormService service) {
+  when(() => service.loadMo(any())).thenAnswer(
+    (_) async => [
+      {'id': 1, 'state': 'confirmed'},
+    ],
+  );
+  when(
+    () => service.loadProductMoves(any()),
+  ).thenAnswer((_) async => <StockMove>[]);
+  when(
+    () => service.loadWorkOrders(any()),
+  ).thenAnswer((_) async => <MoWorkOrder>[]);
+  when(() => service.loadStockScrap(any())).thenAnswer((_) async => []);
+  when(() => service.loadUnbuildOrders(any())).thenAnswer((_) async => []);
+  when(
+    () => service.loadProductScrap(any(), any()),
+  ).thenAnswer((_) async => <Product>[]);
+}
 
 void main() {
   late MockMoFormService mockMoFormService;
   late MockSettingsStorageService mockSettingsStorageService;
+  late MockMoProductionService mockProductionService;
+
+  setUpAll(() {
+    registerFallbackValue(<StockMove>[]);
+  });
 
   setUp(() {
     mockMoFormService = MockMoFormService();
     mockSettingsStorageService = MockSettingsStorageService();
+    mockProductionService = MockMoProductionService();
+    stubReload(mockMoFormService);
   });
 
   group("Manufacturing Update - ", () {
@@ -242,11 +283,16 @@ void main() {
       act: (bloc) => bloc.add(PauseWorkOrder(1, 10)),
       expect: () => [
         const MoFormState(isLoading: true),
-        const MoFormState(isLoading: false, workOrders: []),
+        // A pause re-reads the whole order, not only the work-order list.
+        isA<MoFormState>()
+            .having((s) => s.isLoading, 'isLoading', false)
+            .having((s) => s.workOrders, 'workOrders', isEmpty)
+            .having((s) => s.moItem.isNotEmpty, 'moItem reloaded', true),
       ],
       verify: (_) {
         verify(() => mockMoFormService.pauseWorkOrder(1, 10)).called(1);
         verify(() => mockMoFormService.loadWorkOrders(1)).called(1);
+        verify(() => mockMoFormService.loadMo(1)).called(1);
       },
     );
 
@@ -348,8 +394,11 @@ void main() {
           () => mockMoFormService.initializeClient(),
         ).thenAnswer((_) async {});
         when(
-          () => mockMoFormService.unbuildMo(any()),
-        ).thenAnswer((_) async => true);
+          () => mockMoFormService.unbuildMo(
+            any(),
+            quantity: any(named: 'quantity'),
+          ),
+        ).thenAnswer((_) async => const UnbuildDone());
         when(() => mockMoFormService.loadMo(any())).thenAnswer((_) async => []);
 
         when(
@@ -371,7 +420,7 @@ void main() {
         verify(
           () => mockMoFormService.unbuildMo([
             {'id': 1},
-          ]),
+          ], quantity: null),
         ).called(1);
         verify(() => mockMoFormService.loadMo(1)).called(1);
         verify(() => mockMoFormService.loadUnbuildOrders(1)).called(1);
@@ -385,8 +434,15 @@ void main() {
           () => mockMoFormService.initializeClient(),
         ).thenAnswer((_) async {});
         when(
-          () => mockMoFormService.unbuildMo(any()),
-        ).thenAnswer((_) async => false);
+          () => mockMoFormService.unbuildMo(
+            any(),
+            quantity: any(named: 'quantity'),
+          ),
+        ).thenAnswer(
+          (_) async => const UnbuildFailed(
+            'You should provide a lot number for the final product.',
+          ),
+        );
 
         return MoFormBloc(mockMoFormService, mockSettingsStorageService);
       },
@@ -402,14 +458,14 @@ void main() {
             .having(
               (s) => s.errorMessage,
               'errorMessage',
-              'Failed to unbuild manufacturing order',
+              'You should provide a lot number for the final product.',
             ),
       ],
       verify: (_) {
         verify(
           () => mockMoFormService.unbuildMo([
             {'id': 1},
-          ]),
+          ], quantity: null),
         ).called(1);
       },
     );
@@ -421,7 +477,10 @@ void main() {
           () => mockMoFormService.initializeClient(),
         ).thenAnswer((_) async {});
         when(
-          () => mockMoFormService.unbuildMo(any()),
+          () => mockMoFormService.unbuildMo(
+            any(),
+            quantity: any(named: 'quantity'),
+          ),
         ).thenThrow(Exception('Network error'));
 
         return MoFormBloc(mockMoFormService, mockSettingsStorageService);
@@ -445,8 +504,92 @@ void main() {
         verify(
           () => mockMoFormService.unbuildMo([
             {'id': 1},
-          ]),
+          ], quantity: null),
         ).called(1);
+      },
+    );
+
+    const question = UnbuildNeedsConfirmation(
+      unbuildId: 5,
+      productName: 'Bacon Burger',
+      quantity: 1,
+      uomName: 'Units',
+    );
+
+    blocTest<MoFormBloc, MoFormState>(
+      "keeps Odoo's insufficient-quantity question for the user to answer",
+      build: () {
+        when(
+          () => mockMoFormService.initializeClient(),
+        ).thenAnswer((_) async {});
+        when(
+          () => mockMoFormService.unbuildMo(
+            any(),
+            quantity: any(named: 'quantity'),
+          ),
+        ).thenAnswer((_) async => question);
+        return MoFormBloc(mockMoFormService, mockSettingsStorageService);
+      },
+      act: (bloc) => bloc.add(
+        const UnbuildMo([
+          {'id': 1},
+        ], quantity: 1),
+      ),
+      expect: () => [
+        isA<MoFormState>().having((s) => s.isLoading, 'isLoading', true),
+        isA<MoFormState>()
+            .having((s) => s.isLoading, 'isLoading', false)
+            .having((s) => s.errorMessage, 'errorMessage', '')
+            .having((s) => s.pendingUnbuildWarning, 'question', question),
+      ],
+    );
+
+    blocTest<MoFormBloc, MoFormState>(
+      'Confirm unbuilds the draft and reloads the order',
+      build: () {
+        when(
+          () => mockMoFormService.initializeClient(),
+        ).thenAnswer((_) async {});
+        when(
+          () => mockMoFormService.confirmUnbuild(5),
+        ).thenAnswer((_) async => const UnbuildDone());
+        return MoFormBloc(mockMoFormService, mockSettingsStorageService);
+      },
+      seed: () => const MoFormState(pendingUnbuildWarning: question),
+      act: (bloc) => bloc.add(const ConfirmInsufficientUnbuild(question, 1)),
+      expect: () => [
+        isA<MoFormState>()
+            .having((s) => s.isLoading, 'isLoading', true)
+            .having((s) => s.pendingUnbuildWarning, 'question', isNull),
+        isA<MoFormState>()
+            .having((s) => s.isLoading, 'isLoading', false)
+            .having((s) => s.moItem, 'moItem', isNotEmpty),
+      ],
+      verify: (_) {
+        verify(() => mockMoFormService.confirmUnbuild(5)).called(1);
+        verify(() => mockMoFormService.loadUnbuildOrders(1)).called(1);
+      },
+    );
+
+    blocTest<MoFormBloc, MoFormState>(
+      'Discard deletes the draft unbuild',
+      build: () {
+        when(
+          () => mockMoFormService.discardUnbuild(5),
+        ).thenAnswer((_) async => true);
+        return MoFormBloc(mockMoFormService, mockSettingsStorageService);
+      },
+      seed: () => const MoFormState(pendingUnbuildWarning: question),
+      act: (bloc) => bloc.add(const DismissInsufficientUnbuild(question)),
+      expect: () => [
+        isA<MoFormState>().having(
+          (s) => s.pendingUnbuildWarning,
+          'question',
+          isNull,
+        ),
+      ],
+      verify: (_) {
+        verify(() => mockMoFormService.discardUnbuild(5)).called(1);
       },
     );
 
@@ -630,10 +773,17 @@ void main() {
           () => mockMoFormService.initializeClient(),
         ).thenAnswer((_) async {});
         when(
-          () => mockMoFormService.produceAll(any()),
-        ).thenAnswer((_) async => true);
+          () => mockProductionService.markDone(any()),
+        ).thenAnswer((_) async => const ProduceDone());
         when(() => mockMoFormService.loadMo(any())).thenAnswer((_) async => []);
-        return MoFormBloc(mockMoFormService, mockSettingsStorageService);
+        when(
+          () => mockMoFormService.loadProductMoves(any()),
+        ).thenAnswer((_) async => []);
+        return MoFormBloc(
+          mockMoFormService,
+          mockSettingsStorageService,
+          productionService: mockProductionService,
+        );
       },
       act: (bloc) => bloc.add(
         ProduceAllMo([
@@ -645,21 +795,100 @@ void main() {
         isA<MoFormState>().having((s) => s.isLoading, 'isLoading', false),
       ],
       verify: (_) {
-        verify(() => mockMoFormService.produceAll(1)).called(1);
+        verify(() => mockProductionService.markDone(1)).called(1);
         verify(() => mockMoFormService.loadMo(1)).called(1);
       },
     );
 
+    // Regression: an order marked Done kept every component at "Consumed
+    // 0.00" because only the header was re-read after Produce All.
     blocTest<MoFormBloc, MoFormState>(
-      'emits loading and error state when produce all manufacturing order',
+      'produce all re-reads the consumed quantities, not just the header',
       build: () {
         when(
           () => mockMoFormService.initializeClient(),
         ).thenAnswer((_) async {});
         when(
-          () => mockMoFormService.produceAll(any()),
-        ).thenAnswer((_) async => false);
-        return MoFormBloc(mockMoFormService, mockSettingsStorageService);
+          () => mockProductionService.markDone(any()),
+        ).thenAnswer((_) async => const ProduceDone());
+        when(() => mockMoFormService.loadMo(any())).thenAnswer(
+          (_) async => [
+            {'id': 1, 'state': 'done'},
+          ],
+        );
+        when(() => mockMoFormService.loadProductMoves(any())).thenAnswer(
+          (_) async => [
+            StockMove.fromJson({
+              'id': 7,
+              'product_id': [5, 'Stool Top'],
+              'product_uom_qty': 10.0,
+              'quantity': 10.0,
+              'picked': true,
+            }),
+          ],
+        );
+        return MoFormBloc(
+          mockMoFormService,
+          mockSettingsStorageService,
+          productionService: mockProductionService,
+        );
+      },
+      seed: () => MoFormState(
+        moItem: const [
+          {'id': 1, 'state': 'progress'},
+        ],
+        moveProducts: [
+          StockMove.fromJson({
+            'id': 7,
+            'product_id': [5, 'Stool Top'],
+            'product_uom_qty': 10.0,
+            'quantity': 0.0,
+            'picked': false,
+          }),
+        ],
+      ),
+      act: (bloc) => bloc.add(
+        ProduceAllMo([
+          {'id': 1},
+        ]),
+      ),
+      expect: () => [
+        isA<MoFormState>().having((s) => s.isLoading, 'isLoading', true),
+        isA<MoFormState>()
+            .having((s) => s.isLoading, 'isLoading', false)
+            .having((s) => s.moItem.first['state'], 'state', 'done')
+            .having((s) => s.moveProducts.single.quantity, 'consumed', 10.0),
+      ],
+      verify: (_) {
+        // Everything the screen shows is refreshed together.
+        verify(() => mockMoFormService.loadProductMoves(1)).called(1);
+        verify(() => mockMoFormService.loadWorkOrders(1)).called(1);
+        verify(() => mockMoFormService.loadStockScrap(1)).called(1);
+        verify(() => mockMoFormService.loadUnbuildOrders(1)).called(1);
+      },
+    );
+
+    blocTest<MoFormBloc, MoFormState>(
+      'shows Odoo\'s own message when produce all is refused',
+      build: () {
+        when(
+          () => mockMoFormService.initializeClient(),
+        ).thenAnswer((_) async {});
+        when(() => mockProductionService.markDone(any())).thenAnswer(
+          (_) async => const ProduceFailed(
+            'You need to supply a Lot/Serial Number for product:\n'
+            '- [D_0045_N] Stool (Navy)',
+          ),
+        );
+        when(() => mockMoFormService.loadMo(any())).thenAnswer((_) async => []);
+        when(
+          () => mockMoFormService.loadProductMoves(any()),
+        ).thenAnswer((_) async => []);
+        return MoFormBloc(
+          mockMoFormService,
+          mockSettingsStorageService,
+          productionService: mockProductionService,
+        );
       },
       act: (bloc) => bloc.add(
         ProduceAllMo([
@@ -668,11 +897,56 @@ void main() {
       ),
       expect: () => [
         isA<MoFormState>().having((s) => s.isLoading, 'isLoading', true),
-        isA<MoFormState>().having((s) => s.isLoading, 'isLoading', false),
+        isA<MoFormState>()
+            .having((s) => s.isLoading, 'isLoading', false)
+            .having(
+              (s) => s.errorMessage,
+              'errorMessage',
+              contains('You need to supply a Lot/Serial Number'),
+            ),
       ],
       verify: (_) {
-        verify(() => mockMoFormService.produceAll(1)).called(1);
+        verify(() => mockProductionService.markDone(1)).called(1);
       },
+    );
+
+    blocTest<MoFormBloc, MoFormState>(
+      'hands the backorder wizard to the UI instead of reporting success',
+      build: () {
+        when(
+          () => mockMoFormService.initializeClient(),
+        ).thenAnswer((_) async {});
+        when(() => mockProductionService.markDone(any())).thenAnswer(
+          (_) async => const ProduceWizard(
+            OdooWizardAction(resModel: 'mrp.production.backorder'),
+          ),
+        );
+        when(() => mockMoFormService.loadMo(any())).thenAnswer((_) async => []);
+        when(
+          () => mockMoFormService.loadProductMoves(any()),
+        ).thenAnswer((_) async => []);
+        return MoFormBloc(
+          mockMoFormService,
+          mockSettingsStorageService,
+          productionService: mockProductionService,
+        );
+      },
+      act: (bloc) => bloc.add(
+        ProduceAllMo([
+          {'id': 1},
+        ]),
+      ),
+      expect: () => [
+        isA<MoFormState>().having((s) => s.isLoading, 'isLoading', true),
+        isA<MoFormState>()
+            .having((s) => s.isLoading, 'isLoading', false)
+            .having(
+              (s) => s.pendingProduceWizard?.resModel,
+              'pending wizard',
+              'mrp.production.backorder',
+            )
+            .having((s) => s.errorMessage, 'errorMessage', isEmpty),
+      ],
     );
 
     blocTest<MoFormBloc, MoFormState>(
@@ -682,10 +956,14 @@ void main() {
           () => mockMoFormService.initializeClient(),
         ).thenAnswer((_) async {});
         when(
-          () => mockMoFormService.produceAll(any()),
+          () => mockProductionService.markDone(any()),
         ).thenThrow(Exception("Network error"));
 
-        return MoFormBloc(mockMoFormService, mockSettingsStorageService);
+        return MoFormBloc(
+          mockMoFormService,
+          mockSettingsStorageService,
+          productionService: mockProductionService,
+        );
       },
       act: (bloc) => bloc.add(
         ProduceAllMo([
@@ -703,7 +981,7 @@ void main() {
             ),
       ],
       verify: (_) {
-        verify(() => mockMoFormService.produceAll(1)).called(1);
+        verify(() => mockProductionService.markDone(1)).called(1);
       },
     );
   });

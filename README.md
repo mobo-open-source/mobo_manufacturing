@@ -32,19 +32,18 @@
 ## Screenshots
 
 <div align="center">
-  <img src="assets/git/mo_list.png" width="200" height="433" style="margin:8px;" />
-  <img src="assets/git/mo_form.png" width="200" height="433" style="margin:8px;" />
-  <img src="assets/git/work_order.png" width="200" height="433" style="margin:8px;" />
-  <img src="assets/git/scrap.png" width="200" height="433" style="margin:8px;" />
+  <img src="assets/git/dashboard.png" alt="Dashboard" width="200" height="449" style="margin:8px;" />
+  <img src="assets/git/mo_list.png" alt="Manufacturing orders" width="200" height="449" style="margin:8px;" />
+  <img src="assets/git/mo_form.png" alt="Manufacturing order details" width="200" height="449" style="margin:8px;" />
+  <br />
+  <img src="assets/git/bom.png" alt="Bills of materials" width="200" height="449" style="margin:8px;" />
+  <img src="assets/git/work_order.png" alt="Work orders" width="200" height="449" style="margin:8px;" />
+  <img src="assets/git/scrap.png" alt="Scrap" width="200" height="449" style="margin:8px;" />
 </div>
-
-## Supported Odoo Versions
-- Tested with Odoo v17, v18 and v19.
-- Recommended: Odoo v17+ for optimal performance.
 
 ## Platform Support
 - **Android**: Compatible with Android 7.0 (API 24) and above.
-- **iOS**: Compatible with iOS 12.0 and above.
+- **iOS**: Compatible with iOS 13.0 and above.
 
 ## Technology Stack
 - **Framework**: Flutter (Dart)
@@ -56,20 +55,20 @@
 The app requires the following permissions for full functionality:
 - **Internet Access**: To synchronize data with the Odoo server.
 - **Biometrics**: For secure and fast user authentication (optional).
-- **Storage Access**: To cache production and traceability documents.
+- **Camera and Photos**: To take or choose a profile picture (optional).
 
 ## Getting Started
 
 ### Prerequisites
 - Flutter SDK (Stable Channel)
-- Odoo Instance (v17+)
+- Odoo Instance
 - Android Studio / Xcode / VS Code
 
 ### Installation
 
 1. **Clone the repository**
    ```bash
-   git clone https://github.com/mobo-suite/mobo_manufacturing.git
+   git clone https://github.com/mobo-open-source/mobo_manufacturing.git
    cd mobo_manufacturing
    ```
 
@@ -92,6 +91,14 @@ The app requires the following permissions for full functionality:
 1. **Server Setup**: Enter your Odoo server URL and database name on the first launch.
 2. **Login**: Use your standard Odoo credentials.
 3. **Biometrics**: Enable biometric login from the settings menu for faster access.
+
+### Self-signed certificates and plain HTTP
+- If your server uses a self-signed certificate, the app shows its SHA-256
+  fingerprint and asks before connecting. Compare it with the one from your
+  administrator. Approvals cover that one certificate on that one server, and
+  can be withdrawn under **Settings → Trusted certificates**.
+- `http://` addresses work, for servers on a local network, but the password
+  travels unencrypted. Use `https://` wherever possible.
 
 ## Build Release
 
@@ -126,6 +133,10 @@ flutter build ios --release
 ## Maintainers
 - **Team Mobo** at Cybrosys Technologies
 - For support, contact: mobo@cybrosys.com
+
+## Contributing
+See [CONTRIBUTING.md](CONTRIBUTING.md). Please report security problems
+privately, as described in [SECURITY.md](SECURITY.md).
 
 ## License
 This project is primarily licensed under the **Apache License 2.0**.  

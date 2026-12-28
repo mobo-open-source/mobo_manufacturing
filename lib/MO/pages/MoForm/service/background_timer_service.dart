@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:ui';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter/foundation.dart';
+import '../models/mo_work_order.dart';
 
 /// Service that tracks real-time durations of running work orders in the background.
 ///
@@ -29,6 +30,11 @@ class BackgroundTimerService {
 
   final Map<int, DateTime> _startTimes = {};
   final Map<int, Duration> _baseDurations = {};
+
+  /// When each work order's timer was last started or stopped *from this
+  /// device*. Used by [syncWithServer] to tell a server answer that predates a
+  /// button press from one that does not.
+  final Map<int, DateTime> _changedAt = {};
   Timer? _globalTimer;
 
   /// Broadcast stream of current durations for all active work orders
@@ -85,6 +91,7 @@ class BackgroundTimerService {
     Duration baseDuration = Duration.zero,
   }) async {
     final now = DateTime.now();
+    _changedAt[workOrderId] = now;
     _startTimes[workOrderId] = now;
     _baseDurations[workOrderId] = baseDuration;
 
@@ -97,6 +104,7 @@ class BackgroundTimerService {
   /// @param workOrderId ID of the work order to stop
   /// @return The final accumulated duration, or null if not running
   Future<Duration?> stopWorkOrder(int workOrderId) async {
+    _changedAt[workOrderId] = DateTime.now();
     if (!_startTimes.containsKey(workOrderId)) {
       return null;
     }
@@ -110,6 +118,52 @@ class BackgroundTimerService {
     _updateAllDurations();
 
     return totalDuration;
+  }
+
+  /// Makes the timers agree with what the server reports for [workOrders].
+  ///
+  /// Whether a work order was running used to be known only here, set by the
+  /// Start button of this app. A work order started anywhere else — Odoo's
+  /// backend, the shop floor tablet — came back from the server as in progress
+  /// but with no timer, so Start was offered again and the duration was frozen;
+  /// and a timer persisted across a restart kept counting for a work order that
+  /// had been paused or finished in the meantime. The server's
+  /// `is_user_working` is the truth, so:
+  ///
+  /// - running on the server, no timer here: start one from the true elapsed
+  ///   time (see [MoWorkOrder.elapsedAt]);
+  /// - not running on the server, timer here: drop it;
+  /// - running in both: leave the timer — it keeps counting from where it is.
+  ///
+  /// A row is skipped when its timer was pressed on this device after the row
+  /// was requested ([MoWorkOrder.requestedAt]): the row is older than the press
+  /// and would undo it. Only the work orders in [workOrders] are considered.
+  void syncWithServer(Iterable<MoWorkOrder> workOrders) {
+    final now = DateTime.now();
+    var changed = false;
+    for (final workOrder in workOrders) {
+      final id = workOrder.id;
+      final requestedAt = workOrder.requestedAt;
+      final pressedAt = _changedAt[id];
+      if (requestedAt != null &&
+          pressedAt != null &&
+          pressedAt.isAfter(requestedAt)) {
+        continue;
+      }
+      final isRunning = _startTimes.containsKey(id);
+      if (workOrder.shouldRunTimer && !isRunning) {
+        _startTimes[id] = now;
+        _baseDurations[id] = workOrder.elapsedAt(now);
+        changed = true;
+      } else if (!workOrder.shouldRunTimer && isRunning) {
+        _startTimes.remove(id);
+        _baseDurations.remove(id);
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    unawaited(_persistTimers());
+    _updateAllDurations();
   }
 
   /// Gets the current total duration for a specific work order (live calculation).
@@ -190,7 +244,9 @@ class BackgroundTimerService {
             loadedStartTimes[workOrderId] = startTime;
           }
         });
-      } catch (e) {}
+      } catch (_) {
+        // Unreadable: the timers are rebuilt from Odoo's durations.
+      }
     }
 
     if (baseDurationJson != null && baseDurationJson.isNotEmpty) {
@@ -206,7 +262,8 @@ class BackgroundTimerService {
             loadedBaseDurations[workOrderId] = Duration(seconds: seconds);
           }
         });
-      } catch (e) {
+      } catch (_) {
+        // As above.
       }
     }
 
@@ -247,6 +304,7 @@ class BackgroundTimerService {
   Future<void> clearAllTimers() async {
     _startTimes.clear();
     _baseDurations.clear();
+    _changedAt.clear();
     await _persistTimers();
     _updateAllDurations();
   }

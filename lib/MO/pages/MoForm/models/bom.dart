@@ -24,8 +24,20 @@ class Bom {
   /// - Uses `id` directly
   /// - Extracts `name` from `product_tmpl_id[1]` (many2one display name)
   /// - Falls back to empty string or 0 if fields are missing
+  ///
+  /// The label is Odoo's `display_name` when the answer carries it
+  /// (`REF: [CODE] Product`), else the product template's name.
   factory Bom.fromJson(Map<String, dynamic> json) {
-    return Bom(id: json['id'] ?? 0, name: json['product_tmpl_id'][1] ?? '');
+    final displayName = json['display_name'];
+    final template = json['product_tmpl_id'];
+    return Bom(
+      id: json['id'] ?? 0,
+      name: displayName is String && displayName.isNotEmpty
+          ? displayName
+          : (template is List && template.length > 1
+                ? template[1]?.toString() ?? ''
+                : ''),
+    );
   }
 
   /// Converts this `Bom` instance back to a simple JSON-like map.
