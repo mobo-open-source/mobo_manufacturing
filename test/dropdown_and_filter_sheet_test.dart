@@ -34,6 +34,76 @@ void main() {
       expect(find.text('Select Product'), findsOneWidget);
     });
 
+    group('onSearch', () {
+      late List<String> asked;
+
+      Future<void> pump(
+        WidgetTester tester,
+        Future<List<Map<String, dynamic>>> Function(String) answer,
+      ) async {
+        asked = [];
+        await tester.pumpWidget(
+          _wrap(
+            EditDropdownField(
+              fieldName: 'Product',
+              items: items,
+              isFieldEdit: true,
+              onSearch: (query) {
+                asked.add(query);
+                return answer(query);
+              },
+              onChanged: (_) {},
+            ),
+          ),
+        );
+        await tester.tap(find.byType(TextField));
+        await tester.pump();
+      }
+
+      testWidgets('adds what only the server has, once', (tester) async {
+        await pump(
+          tester,
+          (_) async => [
+            {'id': 2, 'name': 'Bolt'},
+            {'id': 900, 'name': 'Bolt M8'},
+          ],
+        );
+        expect(asked, isEmpty, reason: 'opening the list is not a search');
+
+        await tester.enterText(find.byType(TextField), 'bolt');
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.pump();
+
+        expect(asked, ['bolt']);
+        expect(find.text('Bolt M8'), findsOneWidget);
+        expect(find.text('Bolt'), findsOneWidget);
+        expect(find.text('Steel Sheet'), findsNothing);
+      });
+
+      testWidgets('asks once, for the last text typed', (tester) async {
+        await pump(tester, (_) async => []);
+
+        for (final text in ['b', 'bo', 'bol']) {
+          await tester.enterText(find.byType(TextField), text);
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        await tester.pump(const Duration(milliseconds: 400));
+
+        expect(asked, ['bol']);
+      });
+
+      testWidgets('shows what the device has when it fails', (tester) async {
+        await pump(tester, (_) async => throw Exception('offline'));
+
+        await tester.enterText(find.byType(TextField), 'bolt');
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.pump();
+
+        expect(find.text('Bolt'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      });
+    });
+
     testWidgets('marks required fields with an asterisk', (tester) async {
       await tester.pumpWidget(
         _wrap(

@@ -1,11 +1,11 @@
-import 'package:hive_ce/hive.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../BoM/service/bom_service.dart';
 import '../../WorkCenters/service/work_center_service.dart';
 import '../../MO/pages/MoForm/service/background_timer_service.dart';
-import '../../MO/pages/MoList/service/hive/models.dart';
+import '../../MO/pages/MoForm/service/mo_form_service.dart';
 import '../../WorkOrders/data/work_order_timer_manager.dart';
+import '../../service/offline_lists.dart';
 import '../../shared/services/group_service.dart';
 import '../../shared/services/lot_service.dart';
 import '../../shared/utils/odoo_fields.dart';
@@ -84,29 +84,9 @@ class UserScopedCache {
     await SessionStore.clearCurrent();
   }
 
-  /// Empties the Hive boxes holding the previous account's master data.
-  ///
-  /// Each box is typed, so it has to be opened with its own adapter type —
-  /// reopening `products` as an untyped box throws once the typed box is open.
-  static Future<void> clearOfflineBoxes() async {
-    final products = Hive.isBoxOpen('products')
-        ? Hive.box<HiveProduct>('products')
-        : await Hive.openBox<HiveProduct>('products');
-    final bom = Hive.isBoxOpen('bom')
-        ? Hive.box<HiveBom>('bom')
-        : await Hive.openBox<HiveBom>('bom');
-    final users = Hive.isBoxOpen('users')
-        ? Hive.box<HiveUserModel>('users')
-        : await Hive.openBox<HiveUserModel>('users');
-    final workCenters = Hive.isBoxOpen('workCenters')
-        ? Hive.box<HiveWorkCenter>('workCenters')
-        : await Hive.openBox<HiveWorkCenter>('workCenters');
-
-    await products.clear();
-    await bom.clear();
-    await users.clear();
-    await workCenters.clear();
-  }
+  /// Empties the Hive boxes holding the previous account's master data, and
+  /// drops whatever is still being loaded for it.
+  static Future<void> clearOfflineBoxes() => OfflineLists.clear();
 
   /// Clears the singletons that outlive any widget tree.
   static Future<void> clearInMemory() async {
@@ -117,6 +97,7 @@ class UserScopedCache {
     WorkCenterService.clearCache();
     GroupService.clearCache();
     LotService.clearCache();
+    MoFormService.clearCache();
     WorkOrderTimerManager().clearAll();
     await BackgroundTimerService().clearAllTimers();
   }

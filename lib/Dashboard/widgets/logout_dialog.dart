@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_background_service/flutter_background_service.dart';
 import '../../globals.dart';
 import '../../shared/widgets/mobo/mobo_loader.dart';
 import '../../LoginPage/services/storage_service.dart';
@@ -186,9 +185,6 @@ class _LogoutDialogState extends State<LogoutDialog> {
     /// user's manufacturing orders, work orders and scrap.
     AppBootstrapper.resetAppState(context);
 
-    /// Stop the background sync before the session it relies on disappears.
-    await stopBackgroundService();
-
     /// Ends the session and clears the account's preferences, cached Odoo
     /// client, in-memory timers and offline Hive boxes in one place. Device
     /// preferences (theme, motion, onboarding, server history) are preserved.
@@ -201,16 +197,5 @@ class _LogoutDialogState extends State<LogoutDialog> {
     /// this widget is gone by the time the frame is built.
     Navigator.pushNamedAndRemoveUntil(context, '/login', (route) => false);
     CustomSnackbar.showSuccess(context, 'Logged out successfully');
-  }
-
-  /// Stops Flutter background service if running.
-  Future<void> stopBackgroundService() async {
-    final service = FlutterBackgroundService();
-    final isRunning = await service.isRunning();
-
-    if (isRunning) {
-      service.invoke('stopService');
-      await Future.delayed(const Duration(seconds: 1));
-    } else {}
   }
 }

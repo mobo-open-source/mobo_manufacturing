@@ -2,7 +2,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/company/session/company_session_manager.dart';
 import '../../shared/utils/odoo_fields.dart';
-import '../pages/MoForm/models/mo_lot_info.dart';
 import 'mo_delay_support.dart';
 import 'mo_filters.dart';
 
@@ -532,74 +531,6 @@ class ManufacturingOrderService {
         'kwargs': {},
       });
       return response != null;
-    } catch (e) {
-      return false;
-    }
-  }
-
-  /// Creates and validates an unbuild order (mrp.unbuild) for the given MO.
-  Future<dynamic> unbuildMo(dynamic moId) async {
-    try {
-      final create = await _call({
-        'model': 'mrp.unbuild',
-        'method': 'create',
-        'args': [
-          {
-            'mo_id': moId['id'],
-            'product_id': (moId['product_id'] is List)
-                ? moId['product_id'][0]
-                : null,
-            'product_qty': moId['product_qty'],
-            // `lot_producing_id` up to Odoo 18, `lot_producing_ids` on 19.
-            'lot_id': MoLotInfo.primaryLotId(moId),
-          },
-        ],
-        'kwargs': {},
-      });
-
-      if (create != null) {
-        final response = await _call({
-          'model': 'mrp.unbuild',
-          'method': 'action_validate',
-          'args': [
-            [create],
-          ],
-          'kwargs': {},
-        });
-
-        return response != null;
-      }
-
-      return false;
-    } catch (e) {
-      return false;
-    }
-  }
-
-  /// Creates and validates a scrap record (stock.scrap) linked to the MO.
-  Future<dynamic> scrapMo(moDetails) async {
-    try {
-      final create = await _call({
-        'model': 'stock.scrap',
-        'method': 'create',
-        'args': [moDetails],
-        'kwargs': {},
-      });
-
-      if (create != null) {
-        final response = await _call({
-          'model': 'stock.scrap',
-          'method': 'action_validate',
-          'args': [
-            [create],
-          ],
-          'kwargs': {},
-        });
-
-        return response != null;
-      }
-
-      return false;
     } catch (e) {
       return false;
     }

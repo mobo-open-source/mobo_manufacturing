@@ -3,10 +3,8 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_background_service/flutter_background_service.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:hive_ce/hive.dart';
 import 'package:hugeicons/hugeicons.dart';
 import 'package:loading_animation_widget/loading_animation_widget.dart';
 import 'package:mobo_manufacturing_app/Dashboard/pages/dashboard_mo.dart';
@@ -14,7 +12,6 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../Dashboard/services/app_bootstrapper.dart';
-import '../../MO/pages/MoList/service/hive/models.dart';
 import '../../core/company/session/company_session_manager.dart';
 import '../../core/navigation/flow_navigation.dart';
 import '../../core/providers/motion_provider.dart';
@@ -30,6 +27,7 @@ import '../services/auth_service.dart';
 import '../services/odoo_server_database.dart';
 import '../services/storage_service.dart';
 import '../services/totp_login_service.dart';
+import '../../core/session/user_scoped_cache.dart';
 
 /// Why the code screen closed itself without signing anyone in, returned
 /// through `Navigator.pop` so the screen that opened it decides what to show.
@@ -669,25 +667,7 @@ class _TotpPageState extends State<TotpPage> {
     await StorageService().clearAccounts();
     await CompanySessionManager.clearSessionCache();
     await SecureStorageService().deleteAllPasswords();
-    await stopBackgroundService();
-
-    final productBox = Hive.isBoxOpen('products')
-        ? Hive.box<HiveProduct>('products')
-        : await Hive.openBox<HiveProduct>('products');
-    final bomBox = Hive.isBoxOpen('bom')
-        ? Hive.box<HiveBom>('bom')
-        : await Hive.openBox<HiveBom>('bom');
-    final userBox = Hive.isBoxOpen('users')
-        ? Hive.box<HiveUserModel>('users')
-        : await Hive.openBox<HiveUserModel>('users');
-    final workCenterBox = Hive.isBoxOpen('workCenters')
-        ? Hive.box<HiveWorkCenter>('workCenters')
-        : await Hive.openBox<HiveWorkCenter>('workCenters');
-
-    await productBox.clear();
-    await bomBox.clear();
-    await userBox.clear();
-    await workCenterBox.clear();
+    await UserScopedCache.clearOfflineBoxes();
   }
 
   /// Server URL in the canonical `protocol + host` form used everywhere an
@@ -712,19 +692,6 @@ class _TotpPageState extends State<TotpPage> {
     }
 
     return '$finalProtocol$finalUrl';
-  }
-
-  /// Stops running background service if active.
-  ///
-  /// Ensures background tasks do not persist after logout/reset flows.
-  Future<void> stopBackgroundService() async {
-    final service = FlutterBackgroundService();
-    final isRunning = await service.isRunning();
-
-    if (isRunning) {
-      service.invoke('stopService');
-      await Future.delayed(const Duration(seconds: 1));
-    }
   }
 
   /// Saves server login history to SharedPreferences.

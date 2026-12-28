@@ -5,6 +5,7 @@ import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:flutter/services.dart' show rootBundle, Uint8List;
 import '../../../../WorkOrders/service/work_order_state_labels.dart';
+import '../../../../core/security/app_lock.dart';
 import '../../../../shared/widgets/snackbar.dart';
 import '../models/mo_work_order.dart';
 import '../models/stock_move.dart';
@@ -411,12 +412,14 @@ class PdfGenerator {
   /// Shows success/error snackbar based on result.
   Future<void> savePdfToUserSelectedLocation(Uint8List pdfBytes) async {
     try {
-      await FilePicker.platform.saveFile(
-        dialogTitle: "Save PDF",
-        fileName: "MO_Overview_${DateTime.now().millisecondsSinceEpoch}.pdf",
-        bytes: pdfBytes,
-        type: FileType.custom,
-        allowedExtensions: ['pdf'],
+      await AppLock.errand(
+        () => FilePicker.platform.saveFile(
+          dialogTitle: "Save PDF",
+          fileName: "MO_Overview_${DateTime.now().millisecondsSinceEpoch}.pdf",
+          bytes: pdfBytes,
+          type: FileType.custom,
+          allowedExtensions: ['pdf'],
+        ),
       );
 
       if (!context.mounted) return;

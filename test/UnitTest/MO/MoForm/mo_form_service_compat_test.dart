@@ -4,6 +4,7 @@ import 'package:mobo_manufacturing_app/MO/pages/MoForm/models/unbuild_outcome.da
 import 'package:mobo_manufacturing_app/MO/pages/MoForm/service/mo_form_service.dart';
 import 'package:mobo_manufacturing_app/MO/pages/MoForm/widgets/status_chip.dart';
 import 'package:mobo_manufacturing_app/shared/models/scrap_result.dart';
+import 'package:odoo_rpc/odoo_rpc.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// Records every `call_kw` payload and answers from a table keyed by
@@ -556,6 +557,138 @@ void main() {
       expect(odoo.first('stock.move.unlink')['args'], [
         [77],
       ]);
+    });
+  });
+
+  group('A refused unbuild or scrap leaves no draft', () {
+    final scrap = {'product_id': 12, 'scrap_qty': 2.0, 'production_id': 9};
+    Never refuse(_) => throw OdooException({
+      'message': 'Odoo Server Error',
+      'data': {'message': 'You need to supply a lot number.'},
+    });
+
+    void on20() {
+      odoo.on(
+        'mrp.production.read',
+        (_) => [
+          {
+            'id': 9,
+            'name': 'MO/0001',
+            'state': 'progress',
+            'company_id': [1, 'My Company'],
+            'location_src_id': [8, 'WH/Stock'],
+            'location_dest_id': [11, 'WH/Output'],
+          },
+        ],
+      );
+      odoo.on(
+        'res.company.read',
+        (_) => [
+          {
+            'id': 1,
+            'scrap_location_id': [11, 'Scrap'],
+          },
+        ],
+      );
+    }
+
+    for (final major in [17, 18, 19, 20]) {
+      test('Odoo $major: unbuild', () async {
+        odoo.on('mrp.unbuild.create', (_) => 5);
+        odoo.on('mrp.unbuild.action_validate', refuse);
+        odoo.on('mrp.unbuild.unlink', (_) => true);
+
+        final outcome = await serviceFor(major).unbuildMo([finishedMo({})]);
+
+        expect(odoo.first('mrp.unbuild.unlink')['args'], [
+          [5],
+        ]);
+        expect(
+          (outcome as UnbuildFailed).message,
+          'You need to supply a lot number.',
+        );
+      });
+
+      test('Odoo $major: scrap', () async {
+        final model = major == 20 ? 'stock.move' : 'stock.scrap';
+        if (major == 20) on20();
+        odoo.on('$model.create', (_) => 77);
+        odoo.on(
+          '$model.${major == 20 ? 'action_scrap' : 'action_validate'}',
+          refuse,
+        );
+        odoo.on('$model.unlink', (_) => true);
+
+        final result = await serviceFor(major).scrapMo(scrap);
+
+        expect(odoo.first('$model.unlink')['args'], [
+          [77],
+        ]);
+        expect(result.error, 'You need to supply a lot number.');
+      });
+
+      test('Odoo $major: scrap confirmed without enough stock', () async {
+        final model = major == 20 ? 'stock.move' : 'stock.scrap';
+        odoo.on('stock.warn.insufficient.qty.scrap.create', (_) => 31);
+        odoo.on('stock.warn.insufficient.qty.scrap.action_done', refuse);
+        odoo.on('$model.unlink', (_) => true);
+
+        final result = await serviceFor(major).confirmInsufficientScrap(
+          const InsufficientScrapWarning(
+            scrapId: 77,
+            productId: 12,
+            quantity: 2,
+            uomName: 'Units',
+          ),
+        );
+
+        expect(odoo.first('$model.unlink')['args'], [
+          [77],
+        ]);
+        expect(result.error, 'You need to supply a lot number.');
+      });
+    }
+
+    test('an answer that is not understood removes the draft too', () async {
+      odoo.on('stock.scrap.create', (_) => 3);
+      odoo.on('stock.scrap.action_validate', (_) => false);
+      odoo.on('stock.scrap.unlink', (_) => true);
+
+      expect((await serviceFor(19).scrapMo(scrap)).success, isFalse);
+      expect(odoo.methods, contains('stock.scrap.unlink'));
+    });
+
+    test('a draft that cannot be removed is mentioned', () async {
+      odoo.on('mrp.unbuild.create', (_) => 5);
+      odoo.on('mrp.unbuild.action_validate', refuse);
+      odoo.on('mrp.unbuild.unlink', refuse);
+      odoo.on('stock.scrap.create', (_) => 3);
+      odoo.on('stock.scrap.action_validate', refuse);
+      odoo.on('stock.scrap.unlink', refuse);
+      final service = serviceFor(18);
+
+      final unbuild = await service.unbuildMo([finishedMo({})]);
+      final scrapped = await service.scrapMo(scrap);
+
+      const message =
+          'You need to supply a lot number. It may already be in Odoo, so '
+          'check there before trying again.';
+      expect((unbuild as UnbuildFailed).message, message);
+      expect(scrapped.error, message);
+    });
+
+    test('the draft stays while the user is asked about the stock', () async {
+      odoo.on('stock.scrap.create', (_) => 3);
+      odoo.on(
+        'stock.scrap.action_validate',
+        (_) => {
+          'res_model': 'stock.warn.insufficient.qty.scrap',
+          'context': {'default_product_id': 12, 'default_quantity': 2.0},
+        },
+      );
+
+      expect((await serviceFor(19).scrapMo(scrap)).warning, isNotNull);
+      expect(odoo.methods, isNot(contains('stock.scrap.unlink')));
     });
   });
 

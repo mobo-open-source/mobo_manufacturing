@@ -11,7 +11,9 @@
 - Session ids moved from plain preferences to platform secure storage. Existing
   sign-ins are carried over.
 - The sign-in screens warn that `http://` is not encrypted.
-- The Android background service can no longer be started by other apps.
+- App Lock asks again when you return to the app, not only when it is opened.
+- Switching accounts can no longer leave the previous account's products, bills
+  of materials, users or work centers on the device.
 - Log output, including part of the password reset page, was removed.
 
 ### Fixed
@@ -25,10 +27,16 @@
 - Components, work orders, scraps and unbuilds that could not be loaded show an
   error with a Retry button instead of an empty list. What is already on screen
   stays when a refresh fails.
+- An unbuild or scrap that Odoo refuses no longer leaves a draft behind.
 
 ### Changed
 - The wordmark uses the Manrope font.
 - iOS no longer asks for location or microphone access.
+- Large databases: the pickers load up to 1,000 products, bills of materials and
+  users, and search the server for the rest. Opening an order no longer reads
+  the products again each time.
+- The offline lists are refreshed by the app itself. The separate background
+  service, and the Android permissions it brought, are gone.
 - Unused packages and images were removed.
 
 ## 1.0.4

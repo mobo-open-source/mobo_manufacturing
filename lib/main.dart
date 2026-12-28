@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter_background_service/flutter_background_service.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:timezone/data/latest.dart' as tz;
 import 'Dashboard/services/app_bootstrapper.dart';
@@ -11,6 +10,7 @@ import 'MO/pages/MoForm/service/background_timer_service.dart';
 import 'core/company/providers/company_provider.dart';
 import 'core/company/session/company_session_manager.dart';
 import 'core/network/device_user_agent.dart';
+import 'core/security/app_lock.dart';
 import 'core/security/server_trust.dart';
 import 'core/security/untrusted_certificate_dialog.dart';
 import 'core/providers/motion_provider.dart';
@@ -120,34 +120,30 @@ class LoginApp extends StatefulWidget {
   State<LoginApp> createState() => _LoginAppState();
 }
 
-class _LoginAppState extends State<LoginApp> with WidgetsBindingObserver {
+class _LoginAppState extends State<LoginApp> {
   bool isDarkMode = false;
-  bool _wasBackgrounded = false;
+
+  /// The session may have been ended in Odoo while the app was away
+  /// (Preferences → Devices → Log out): once the user is back, and past the App
+  /// Lock, land on login right away rather than at the next refresh.
+  final AppLock _appLock = AppLock(
+    onReturned: () => unawaited(CompanySessionManager.verifySession()),
+  );
 
   @override
   void initState() {
     super.initState();
     CompanySessionManager.onSessionEnded = _onSessionEnded;
-    WidgetsBinding.instance.addObserver(this);
+    // Before MaterialApp adds its own, so a locked app gets Back first.
+    WidgetsBinding.instance.addObserver(_appLock);
   }
 
   @override
   void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
+    WidgetsBinding.instance.removeObserver(_appLock);
+    _appLock.dispose();
     CompanySessionManager.onSessionEnded = null;
     super.dispose();
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused) _wasBackgrounded = true;
-    if (state == AppLifecycleState.resumed && _wasBackgrounded) {
-      _wasBackgrounded = false;
-      // The session may have been ended in Odoo while the app was away
-      // (Preferences → Devices → Log out); land on login now rather than at
-      // the next refresh.
-      unawaited(CompanySessionManager.verifySession());
-    }
   }
 
   /// The server ended the session (Odoo's Preferences → Devices → Log out, a
@@ -161,8 +157,6 @@ class _LoginAppState extends State<LoginApp> with WidgetsBindingObserver {
     if (context != null && context.mounted) {
       AppBootstrapper.resetAppState(context);
     }
-    final service = FlutterBackgroundService();
-    if (await service.isRunning()) service.invoke('stopService');
     await AccountSwitcher.signOut(
       keepOtherAccounts: true,
       endServerSession: false,
@@ -201,7 +195,12 @@ class _LoginAppState extends State<LoginApp> with WidgetsBindingObserver {
       // a dropdown's open text field and the keyboard would just sit there.
       // One app-wide handler (and the observer above, for routes) instead of
       // one per screen or field — see core/navigation/unfocus.dart.
-      builder: unfocusOnOutsideTap,
+      //
+      // The App Lock covers all of it, dialogs included.
+      builder: (context, child) => AppLockGate(
+        lock: _appLock,
+        child: unfocusOnOutsideTap(context, child),
+      ),
       initialRoute: '/',
       routes: {
         '/': (context) => VideoSplashScreen(),

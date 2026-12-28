@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:loading_animation_widget/loading_animation_widget.dart';
 import '../../../../../../globals.dart';
+import '../../../service/picker_search.dart';
 import '../../../../../../shared/widgets/confirmation_dialog_widget.dart';
 import '../../../../../../shared/widgets/edit_dropdown_field.dart';
 import '../../../../../../shared/widgets/field_label.dart';
@@ -283,12 +284,10 @@ class _EditProductLineDialogState extends State<EditProductLineDialog> {
                         idNotNameShow: true,
                         isFieldEdit: true,
                         items: widget.products.map((p) => p.toJson()).toList(),
-                        value: widget.products
-                            .firstWhere(
-                              (element) => element.id == selectedMo,
-                              orElse: () => Product(id: 0, name: ''),
-                            )
-                            .toJson(),
+                        onSearch: PickerSearches.products(widget.products),
+                        value: selectedMo != null
+                            ? {'id': selectedMo, 'name': selectedMoName}
+                            : null,
                         onChanged: (value) {
                           setState(() {
                             selectedMo = value?['id'];

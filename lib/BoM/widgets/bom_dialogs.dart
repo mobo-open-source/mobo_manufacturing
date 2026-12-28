@@ -4,6 +4,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
 import '../../MO/pages/MoForm/widgets/mo_form/dialogs/mo_dialog_kit.dart';
+import '../../core/security/app_lock.dart';
 import '../../shared/widgets/duration_picker_sheet.dart';
 import '../../shared/widgets/mobo/mobo_checkbox.dart';
 import '../../shared/widgets/mobo/mobo_select_field.dart';
@@ -896,10 +897,12 @@ class _BomOperationDialogState extends State<_BomOperationDialog> {
   }
 
   Future<void> _pickPdf() async {
-    final picked = await FilePicker.platform.pickFiles(
-      type: FileType.custom,
-      allowedExtensions: const ['pdf'],
-      withData: true,
+    final picked = await AppLock.errand(
+      () => FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: const ['pdf'],
+        withData: true,
+      ),
     );
     final file = picked?.files.firstOrNull;
     final bytes = file?.bytes;

@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:mobo_manufacturing_app/core/colors/app_colors.dart';
 import '../../../../Rating/review_service.dart';
+import '../../../../service/offline_lists.dart';
 import '../../../../core/navigation/data_loss_warning_dialog.dart';
 import '../../../../globals.dart';
 import 'package:hive_ce/hive.dart';
@@ -426,8 +427,8 @@ class _MOFormViewPageState extends State<MOFormViewPage>
   /// the bloc, which only slowed the first load down.
   Future<void> _loadOnlineData() async {
     try {
+      final account = OfflineLists.account;
       final productBox = await Hive.openBox<HiveProduct>('products');
-      final bomBox = await Hive.openBox<HiveBom>('bom');
       final userBox = await Hive.openBox<HiveUserModel>('users');
       final workCenterBox = await Hive.openBox<HiveWorkCenter>('workCenters');
       final odooService = MoFormService();
@@ -441,7 +442,6 @@ class _MOFormViewPageState extends State<MOFormViewPage>
       }
 
       if (productBox.isNotEmpty &&
-          bomBox.isNotEmpty &&
           userBox.isNotEmpty &&
           workCenterBox.isNotEmpty) {
         products = productBox.values
@@ -454,34 +454,15 @@ class _MOFormViewPageState extends State<MOFormViewPage>
             .map((hiveW) => WorkCenter(id: hiveW.id, name: hiveW.name))
             .toList();
       } else {
-        final fetchedProducts = await odooService.loadProducts();
-        final fetchedBoms = productTmplId is int
-            ? await odooService.loadBomId(productTmplId)
-            : <Bom>[];
-        final fetchedUsers = await odooService.loadUsers();
-        final fetchedWorkCenters = await odooService.loadWorkCenters();
-
-        await productBox.clear();
-        await productBox.addAll(
-          fetchedProducts.map((p) => HiveProduct(id: p.id, name: p.name)),
+        products = await odooService.loadProducts();
+        users = await odooService.loadUsers();
+        workCenters = await odooService.loadWorkCenters();
+        await OfflineLists.save(
+          account,
+          products: products,
+          users: users,
+          workCenters: workCenters,
         );
-        await bomBox.clear();
-        await bomBox.addAll(
-          fetchedBoms.map((b) => HiveBom(id: b.id, name: b.name)),
-        );
-        await userBox.clear();
-        await userBox.addAll(
-          fetchedUsers.map((u) => HiveUserModel(id: u.id, name: u.name)),
-        );
-        await workCenterBox.clear();
-        await workCenterBox.addAll(
-          fetchedWorkCenters.map((w) => HiveWorkCenter(id: w.id, name: w.name)),
-        );
-
-        products = fetchedProducts;
-        billOfMaterial = fetchedBoms;
-        users = fetchedUsers;
-        workCenters = fetchedWorkCenters;
       }
     } catch (e) {
       // Only edit mode needs these; the order itself is loaded (and its

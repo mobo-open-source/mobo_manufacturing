@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:hugeicons/hugeicons.dart';
 
 import '../../../../../../shared/widgets/edit_dropdown_field.dart';
+import '../../../service/picker_search.dart';
 import '../../../models/product.dart';
 import 'mo_dialog_kit.dart';
 
@@ -125,13 +126,9 @@ class _AddProductLineDialogState extends State<AddProductLineDialog> {
               idNotNameShow: true,
               isFieldEdit: true,
               items: widget.products.map((p) => p.toJson()).toList(),
+              onSearch: PickerSearches.products(widget.products),
               value: selectedMo != null
-                  ? widget.products
-                        .firstWhere(
-                          (element) => element.id == selectedMo,
-                          orElse: () => Product(id: 0, name: ''),
-                        )
-                        .toJson()
+                  ? {'id': selectedMo, 'name': selectedMoName}
                   : null,
               onChanged: (value) {
                 setState(() {

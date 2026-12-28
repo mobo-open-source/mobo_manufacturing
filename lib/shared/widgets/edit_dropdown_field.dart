@@ -31,6 +31,11 @@ class EditDropdownField extends StatefulWidget {
   final bool hintRemove;
   final bool isRequired;
 
+  /// Looks up what is typed on the server, for a list too long to hold in
+  /// [items]. Its matches are added below those found in [items]; if it fails,
+  /// only those are shown.
+  final Future<List<Map<String, dynamic>>> Function(String query)? onSearch;
+
   /// Validation message shown under the field.
   final String? errorText;
 
@@ -60,6 +65,7 @@ class EditDropdownField extends StatefulWidget {
     this.idNotNameShow = false,
     this.hintRemove = false,
     this.isRequired = false,
+    this.onSearch,
     this.errorText,
     this.itemSubtitleBuilder,
     this.isLoading = false,
@@ -81,6 +87,12 @@ class _EditDropdownFieldState extends State<EditDropdownField>
   /// Space kept between the list and the field, and the list and the edge.
   static const double _optionsGap = 4;
   static const double _optionsEdge = 8;
+
+  /// How long typing has to pause before the server is asked.
+  static const Duration _searchDelay = Duration(milliseconds: 300);
+
+  /// The latest query, so one typed over is not sent.
+  int _searchId = 0;
 
   late final TextEditingController _controller;
   late final FocusNode _focusNode;
@@ -237,6 +249,30 @@ class _EditDropdownFieldState extends State<EditDropdownField>
     return null;
   }
 
+  /// [local] followed by what the server finds for [query].
+  ///
+  /// [Autocomplete] ignores an answer that arrives after a newer query.
+  Future<Iterable<Map<String, dynamic>>> _withServerMatches(
+    String query,
+    List<Map<String, dynamic>> local,
+  ) async {
+    final id = ++_searchId;
+    await Future<void>.delayed(_searchDelay);
+    final search = widget.onSearch;
+    if (!mounted || id != _searchId || search == null) return local;
+    try {
+      final found = await search(query);
+      final known = {for (final item in local) item['id']};
+      return [
+        ...local,
+        for (final item in found)
+          if (known.add(item['id'])) item,
+      ];
+    } catch (_) {
+      return local;
+    }
+  }
+
   /// Moves the currently-selected item to the front of [items] so it's the
   /// first thing shown when the results list opens.
   List<Map<String, dynamic>> _withSelectedFirst(
@@ -359,7 +395,13 @@ class _EditDropdownFieldState extends State<EditDropdownField>
                           ).toLowerCase().contains(query),
                         )
                         .toList();
-              return _withSelectedFirst(filtered);
+              final local = _withSelectedFirst(filtered);
+              // Any answer still on its way is for an older query.
+              if (query.isEmpty || widget.onSearch == null) {
+                _searchId++;
+                return local;
+              }
+              return _withServerMatches(query, local);
             },
             onSelected: _selectItem,
             fieldViewBuilder:
