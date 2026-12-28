@@ -298,12 +298,15 @@ void main() {
       },
     );
 
-    test('a server error is a failure', () async {
+    test('a server error reaches the caller', () async {
       odoo.on(
         'mrp.workcenter.productivity.create',
         (_) => throw Exception('x'),
       );
-      expect(await serviceFor(19).blockWorkOrder(9, 10, 3, 5, 'jam'), isFalse);
+      await expectLater(
+        serviceFor(19).blockWorkOrder(9, 10, 3, 5, 'jam'),
+        throwsException,
+      );
     });
   });
 

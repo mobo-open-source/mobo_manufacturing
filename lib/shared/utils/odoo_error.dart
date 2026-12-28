@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:http/http.dart' show ClientException;
 import 'package:odoo_rpc/odoo_rpc.dart';
 
 import '../../core/company/services/connectivity_service.dart';
@@ -41,13 +42,22 @@ String odooErrorMessage(Object? error, {required String fallback}) {
   if (error is TimeoutException) {
     return 'The server took too long to answer. Please try again.';
   }
-  if (error is SocketException || error is HandshakeException) {
+  // A [ClientException] is http's own word for a dropped connection, and its
+  // text ends in the address that was called.
+  if (error is SocketException ||
+      error is HandshakeException ||
+      error is ClientException) {
     return 'Could not reach the server. Please check your connection and try '
         'again.';
   }
   if (error is FormatException) {
     return 'The server sent a response the app could not read. Please try '
         'again.';
+  }
+  // An answer that was not shaped as expected: Dart's text for it ("type
+  // 'Null' is not a subtype of…") is about the code, not for the user.
+  if (error is TypeError || error is NoSuchMethodError || error is RangeError) {
+    return fallback;
   }
 
   final extracted = _usable(

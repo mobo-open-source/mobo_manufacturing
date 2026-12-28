@@ -4,6 +4,7 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:mobo_manufacturing_app/MO/pages/MoForm/models/product.dart';
 import 'package:mobo_manufacturing_app/MO/pages/MoForm/models/stock_move.dart';
 import 'package:mobo_manufacturing_app/MO/pages/MoForm/widgets/mo_form/dialogs/edit_product_line_dialog.dart';
+import 'package:mobo_manufacturing_app/shared/widgets/confirmation_dialog_widget.dart';
 
 /// Edit Product Line has a close (x) at the right of its heading, like the
 /// other MO dialogs, so it can be dismissed without saving or deleting.
@@ -14,9 +15,13 @@ void main() {
   var saved = 0;
   var deleted = 0;
 
+  /// What Odoo answers to a save or a delete: null, or why it refuses.
+  String? refusal;
+
   setUp(() {
     saved = 0;
     deleted = 0;
+    refusal = null;
   });
 
   Future<void> openDialog(WidgetTester tester, {bool dark = false}) async {
@@ -49,8 +54,14 @@ void main() {
                     index: 0,
                     products: [Product(id: 1, name: 'Bolt')],
                     isDraft: true,
-                    onSave: (_, _, _, _) => saved++,
-                    onDelete: () => deleted++,
+                    onSave: (_, _, _, _) async {
+                      saved++;
+                      return refusal;
+                    },
+                    onDelete: () async {
+                      deleted++;
+                      return refusal;
+                    },
                   ),
                 ),
                 child: const Text('open'),
@@ -124,5 +135,109 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.text('Edit Product Line'), findsOneWidget);
     expect(find.byTooltip('Close'), findsOneWidget);
+  });
+
+  group('Delete', () {
+    /// The button of the question on top of the dialog.
+    Finder confirmButton() => find.descendant(
+      of: find.byType(ConfirmationDialogWidget),
+      matching: find.text('Delete'),
+    );
+
+    testWidgets('asks first, naming the component', (tester) async {
+      await openDialog(tester);
+      await tester.tap(find.text('Delete'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Delete Component?'), findsOneWidget);
+      expect(
+        find.text('Bolt will be removed from this manufacturing order.'),
+        findsOneWidget,
+      );
+      expect(deleted, 0);
+    });
+
+    testWidgets('cancelling deletes nothing and keeps the dialog', (
+      tester,
+    ) async {
+      await openDialog(tester);
+      await tester.tap(find.text('Delete'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+
+      expect(deleted, 0);
+      expect(find.text('Delete Component?'), findsNothing);
+      expect(find.text('Edit Product Line'), findsOneWidget);
+    });
+
+    testWidgets('confirming deletes the line and closes the dialog', (
+      tester,
+    ) async {
+      await openDialog(tester);
+      await tester.tap(find.text('Delete'));
+      await tester.pumpAndSettle();
+      await tester.tap(confirmButton());
+      await tester.pumpAndSettle();
+
+      expect(deleted, 1);
+      expect(find.text('Edit Product Line'), findsNothing);
+    });
+
+    testWidgets('a refusal is shown in the dialog, which stays open', (
+      tester,
+    ) async {
+      refusal = 'You can only delete draft or cancelled moves.';
+      await openDialog(tester);
+      await tester.tap(find.text('Delete'));
+      await tester.pumpAndSettle();
+      await tester.tap(confirmButton());
+      await tester.pumpAndSettle();
+
+      expect(deleted, 1);
+      expect(find.text('Delete Component?'), findsNothing);
+      expect(find.text('Edit Product Line'), findsOneWidget);
+      expect(
+        find.text('You can only delete draft or cancelled moves.'),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('Save', () {
+    /// The second text field: the product picker holds the first.
+    Finder toConsume() => find.byType(TextField).last;
+
+    testWidgets('closes the dialog once it went through', (tester) async {
+      await openDialog(tester);
+      await tester.enterText(toConsume(), '7');
+      await tester.pump();
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+
+      expect(saved, 1);
+      expect(find.text('Edit Product Line'), findsNothing);
+    });
+
+    testWidgets('a refusal keeps what was entered, and can be retried', (
+      tester,
+    ) async {
+      refusal = 'The quantity is not allowed.';
+      await openDialog(tester);
+      await tester.enterText(toConsume(), '7');
+      await tester.pump();
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('The quantity is not allowed.'), findsOneWidget);
+      expect(tester.widget<TextField>(toConsume()).controller!.text, '7');
+
+      refusal = null;
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+      expect(saved, 2);
+      expect(find.text('Edit Product Line'), findsNothing);
+    });
   });
 }

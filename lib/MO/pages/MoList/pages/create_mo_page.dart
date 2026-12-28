@@ -1503,7 +1503,7 @@ class _CreateMOViewPageState extends State<CreateMOViewPage> {
         products: products,
         // A new order is a draft: no consumed quantity to edit yet.
         isDraft: true,
-        onSave: (productId, productName, quantity, toConsume) {
+        onSave: (productId, productName, quantity, toConsume) async {
           final edited = BomLineModel(
             productId: productId,
             productName: productName,
@@ -1516,8 +1516,9 @@ class _CreateMOViewPageState extends State<CreateMOViewPage> {
               manualComponents[row.index] = edited;
             }
           });
+          return null;
         },
-        onDelete: () {
+        onDelete: () async {
           setState(() {
             if (row.fromBom) {
               _removedBomLines.add(row.index);
@@ -1525,6 +1526,7 @@ class _CreateMOViewPageState extends State<CreateMOViewPage> {
               manualComponents.removeAt(row.index);
             }
           });
+          return null;
         },
       ),
     );

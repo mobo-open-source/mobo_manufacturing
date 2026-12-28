@@ -18,6 +18,13 @@
 - Password reset no longer reports success when the server did not confirm it.
 - Screens closed while a request was running no longer cause errors.
 - Failing to load work centers, block reasons or a company switch is now shown.
+- Start, Pause and Done on a manufacturing order's work order show why Odoo
+  refused, and the timer changes only once Odoo accepted.
+- Adding, editing, deleting or consuming a component shows why it failed; the
+  dialog stays open with what was entered. Deleting one asks first.
+- Components, work orders, scraps and unbuilds that could not be loaded show an
+  error with a Retry button instead of an empty list. What is already on screen
+  stays when a refresh fails.
 
 ### Changed
 - The wordmark uses the Manrope font.

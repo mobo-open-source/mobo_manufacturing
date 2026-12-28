@@ -94,7 +94,7 @@ extension _MoFormActions on _MOFormViewPageState {
               ),
               child: InkWell(
                 borderRadius: BorderRadius.circular(10),
-                onTap: () => _openRelatedLink(context, state, link),
+                onTap: () => _openRelatedLink(context, link),
                 child: Padding(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 12,
@@ -132,11 +132,30 @@ extension _MoFormActions on _MOFormViewPageState {
     );
   }
 
+  /// Why the first of [sections] that has nothing to show could not be loaded,
+  /// or null when they all can be used. What is built from them (Overview, the
+  /// Scrap dialog, …) would otherwise read as an order that has none.
+  String? _missingSection(MoFormState state, List<MoFormSection> sections) {
+    for (final section in sections) {
+      final reason = state.loadErrors[section];
+      if (reason == null) continue;
+      final isEmpty = switch (section) {
+        MoFormSection.order => state.moItem.isEmpty,
+        MoFormSection.components => state.moveProducts.isEmpty,
+        MoFormSection.workOrders => state.workOrders.isEmpty,
+        MoFormSection.scraps => state.scrapProduct.isEmpty,
+        MoFormSection.unbuilds => state.unbuildOrders.isEmpty,
+        MoFormSection.scrapProducts => state.productScrap.isEmpty,
+      };
+      if (isEmpty) return '${section.loadFailedTitle}. $reason';
+    }
+    return null;
+  }
+
   /// Opens what [link] points at; the order is re-read on the way back, since
   /// what was opened (a child order, a backorder) may have changed it.
   Future<void> _openRelatedLink(
     BuildContext context,
-    MoFormState state,
     MoRelatedLink link,
   ) async {
     final method = link.method;
@@ -151,10 +170,24 @@ extension _MoFormActions on _MOFormViewPageState {
         moId: _moId,
         method: method,
       );
-    } else if (link.key == 'unbuilds') {
-      page = UnbuildPage(unbuildOrders: state.unbuildOrders);
     } else {
-      page = ScrapPage(scrapProduct: state.scrapProduct);
+      // Follows the bloc, so Retry on the page shows what it loaded.
+      page = BlocBuilder<MoFormBloc, MoFormState>(
+        bloc: _bloc,
+        builder: (_, state) => link.key == 'unbuilds'
+            ? UnbuildPage(
+                unbuildOrders: state.unbuildOrders,
+                loadError: state.loadErrors[MoFormSection.unbuilds],
+                isLoading: state.isLoading,
+                onRetry: _retryLoad,
+              )
+            : ScrapPage(
+                scrapProduct: state.scrapProduct,
+                loadError: state.loadErrors[MoFormSection.scraps],
+                isLoading: state.isLoading,
+                onRetry: _retryLoad,
+              ),
+      );
     }
     await Navigator.of(context).push(MaterialPageRoute(builder: (_) => page));
     if (mounted && !_bloc.isClosed) _bloc.add(RefreshMoFormData(_moId));

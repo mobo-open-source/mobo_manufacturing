@@ -2,15 +2,37 @@ import 'package:flutter/material.dart';
 import 'package:hugeicons/hugeicons.dart';
 import 'package:intl/intl.dart';
 
+import '../../../../BoM/widgets/bom_state_view.dart';
 import '../../../../shared/widgets/mobo/mobo_list_card.dart';
+import '../../../../shared/widgets/mobo/mobo_loader.dart';
 import '../../../../shared/widgets/mobo/mobo_theme.dart';
 import '../../../../shared/widgets/no_results_empty_state.dart';
 import '../../../../shared/widgets/safe_scaffold.dart';
+import '../../../widgets/mo_page_error.dart';
+import '../bloc/mo_form/mo_form_state.dart';
 
+/// The scrap orders of a manufacturing order.
 class ScrapPage extends StatelessWidget {
   final List<dynamic> scrapProduct;
 
-  const ScrapPage({super.key, required this.scrapProduct});
+  /// Why the scrap orders could not be loaded, or null when they were. Shown
+  /// with a Retry button in place of "No scrap orders found"; a list loaded
+  /// before stays, with a notice above it.
+  final String? loadError;
+
+  /// Loads them again.
+  final VoidCallback? onRetry;
+
+  /// They are being loaded again.
+  final bool isLoading;
+
+  const ScrapPage({
+    super.key,
+    required this.scrapProduct,
+    this.loadError,
+    this.onRetry,
+    this.isLoading = false,
+  });
 
   /// Reads a many2one cell (`[id, display_name]`) as text.
   static String _displayName(dynamic value) {
@@ -55,14 +77,36 @@ class ScrapPage extends StatelessWidget {
         ),
         automaticallyImplyLeading: false,
       ),
-      body: scrapProduct.isEmpty
-          ? const NoResultsEmptyState(emptyTitle: 'No scrap orders found')
-          : ListView.builder(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-              itemCount: scrapProduct.length,
-              itemBuilder: (context, index) =>
-                  _ScrapCard(item: scrapProduct[index], showLot: hasLots),
-            ),
+      body: _buildBody(hasLots),
+    );
+  }
+
+  Widget _buildBody(bool hasLots) {
+    final error = loadError;
+    if (scrapProduct.isEmpty) {
+      if (error == null) {
+        return const NoResultsEmptyState(emptyTitle: 'No scrap orders found');
+      }
+      if (isLoading) return const Center(child: MoboLoader());
+      return BomStateView.error(
+        title: MoFormSection.scraps.loadFailedTitle,
+        message: error,
+        onAction: onRetry ?? () {},
+      );
+    }
+    return Column(
+      children: [
+        if (error != null)
+          MoOutOfDateNotice(onRetry: isLoading ? null : onRetry),
+        Expanded(
+          child: ListView.builder(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+            itemCount: scrapProduct.length,
+            itemBuilder: (context, index) =>
+                _ScrapCard(item: scrapProduct[index], showLot: hasLots),
+          ),
+        ),
+      ],
     );
   }
 }

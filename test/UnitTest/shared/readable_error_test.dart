@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' show ClientException;
 import 'package:mobo_manufacturing_app/core/navigation/global_keys.dart';
 import 'package:mobo_manufacturing_app/shared/utils/database_expiry.dart';
 import 'package:mobo_manufacturing_app/shared/utils/odoo_error.dart';
@@ -126,6 +127,30 @@ void main() {
         odooErrorMessage(const FormatException('<html>'), fallback: fallback),
         'The server sent a response the app could not read. Please try again.',
       );
+    });
+
+    test('never shows the address of a dropped connection', () {
+      expect(
+        odooErrorMessage(
+          ClientException(
+            'Connection closed before full header was received',
+            Uri.parse('https://erp.example.com/web/dataset/call_kw'),
+          ),
+          fallback: fallback,
+        ),
+        'Could not reach the server. Please check your connection and try again.',
+      );
+    });
+
+    test('never shows what Dart says about an unexpected answer', () {
+      Object? caught;
+      try {
+        final dynamic answer = 'text';
+        answer as int;
+      } catch (e) {
+        caught = e;
+      }
+      expect(odooErrorMessage(caught, fallback: fallback), fallback);
     });
 
     test('keeps the expired-database message intact', () {
