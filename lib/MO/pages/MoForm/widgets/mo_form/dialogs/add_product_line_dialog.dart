@@ -14,7 +14,7 @@ import 'mo_dialog_kit.dart';
 /// • Validates product selection
 /// • Keeps the Add button loading until `onAdd(productId, productName,
 ///   toConsume, quantity)` completes: closed when the line was added, left
-///   open with what was entered when it was not
+///   open with what was entered, and the reason, when it was not
 ///
 /// Laid out as mobo CRM's form dialogs ([MoFormDialog]): a close icon in the
 /// title row instead of a Cancel button.
@@ -24,8 +24,8 @@ class AddProductLineDialog extends StatefulWidget {
   final bool isDraft;
 
   /// Adds the line: (productId, productName, toConsumeQty, producedQty).
-  /// Completes with whether it went through.
-  final Future<bool> Function(int, String, double, double) onAdd;
+  /// Completes with why it could not be added, or null when it was.
+  final Future<String?> Function(int, String, double, double) onAdd;
 
   const AddProductLineDialog({
     super.key,
@@ -48,6 +48,9 @@ class _AddProductLineDialogState extends State<AddProductLineDialog> {
 
   /// The line has been sent and Odoo has not answered yet.
   bool isLoading = false;
+
+  /// Why the line was not added, shown under the fields.
+  String? errorMessage;
 
   /// Whether the required fields are actually filled: a product picked, and
   /// a "To Consume" quantity greater than zero — the controller defaults to
@@ -76,18 +79,24 @@ class _AddProductLineDialogState extends State<AddProductLineDialog> {
         double.tryParse(qtyToConsumeController.text.trim()) ?? 0.0;
     final quantity = double.tryParse(qtyController.text.trim()) ?? 0.0;
     final navigator = Navigator.of(context);
-    setState(() => isLoading = true);
-    final ok = await widget.onAdd(
+    setState(() {
+      isLoading = true;
+      errorMessage = null;
+    });
+    final error = await widget.onAdd(
       productId,
       selectedMoName ?? 'Unnamed',
       toConsume,
       quantity,
     );
     if (!mounted) return;
-    if (ok) {
+    if (error == null) {
       navigator.pop();
     } else {
-      setState(() => isLoading = false);
+      setState(() {
+        isLoading = false;
+        errorMessage = error;
+      });
     }
   }
 
@@ -156,6 +165,10 @@ class _AddProductLineDialogState extends State<AddProductLineDialog> {
                   decimal: true,
                 ),
               ),
+            ],
+            if (errorMessage != null) ...[
+              const SizedBox(height: 16),
+              MoInlineMessage(text: errorMessage!),
             ],
           ],
         ),

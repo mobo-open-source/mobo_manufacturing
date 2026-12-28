@@ -187,6 +187,15 @@ void main() {
         .last;
   }
 
+  /// *Delete* in the open editor, then in the question it asks first.
+  Future<void> deleteLine(WidgetTester tester) async {
+    await tester.tap(find.text('Delete'));
+    await tester.pumpAndSettle();
+    expect(find.text('Delete Component?'), findsOneWidget);
+    await tester.tap(find.text('Delete').last);
+    await tester.pumpAndSettle();
+  }
+
   Future<void> save(WidgetTester tester) async {
     await tester.tap(find.text('Save'));
     await tester.pumpAndSettle();
@@ -259,8 +268,7 @@ void main() {
       await pickProductWithBom(tester);
 
       await openEditor(tester, 'Table Top');
-      await tester.tap(find.text('Delete'));
-      await tester.pumpAndSettle();
+      await deleteLine(tester);
 
       expect(inTable('Table Top'), findsNothing);
       expect(inTable('Wooden Leg'), findsOneWidget);
@@ -274,8 +282,7 @@ void main() {
       await pickProductWithBom(tester);
 
       await openEditor(tester, 'Table Top');
-      await tester.tap(find.text('Delete'));
-      await tester.pumpAndSettle();
+      await deleteLine(tester);
       await setMoQuantity(tester, '2');
 
       expect(inTable('Table Top'), findsNothing);
@@ -311,8 +318,7 @@ void main() {
       await pumpPage(tester);
       await pickProductWithBom(tester);
       await openEditor(tester, 'Table Top');
-      await tester.tap(find.text('Delete'));
-      await tester.pumpAndSettle();
+      await deleteLine(tester);
 
       await tester.tap(
         find
@@ -379,8 +385,7 @@ void main() {
       await addByHand(tester, product: 'Wooden Leg', quantity: '2');
 
       await openEditor(tester, 'Screw');
-      await tester.tap(find.text('Delete'));
-      await tester.pumpAndSettle();
+      await deleteLine(tester);
 
       expect(inTable('Screw'), findsNothing);
       expect(inTable('Wooden Leg'), findsOneWidget);
@@ -392,8 +397,7 @@ void main() {
       await addByHand(tester, product: 'Screw', quantity: '4');
 
       await openEditor(tester, 'Screw');
-      await tester.tap(find.text('Delete'));
-      await tester.pumpAndSettle();
+      await deleteLine(tester);
 
       expect(find.text('No components yet'), findsOneWidget);
     });

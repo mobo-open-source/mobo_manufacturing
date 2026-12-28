@@ -3,7 +3,7 @@ part of 'mo_form_view_page.dart';
 /// The work order table of the MO page: its rows, dialogs and timer actions.
 extension _MoFormWorkOrders on _MOFormViewPageState {
   /// Shows dialog to create a new work order
-  void _showAddWorkOrderDialog(BuildContext parentContext, bloc) {
+  void _showAddWorkOrderDialog(BuildContext parentContext) {
     TextEditingController expectedDurationController = TextEditingController(
       text: "00:00",
     );
@@ -326,6 +326,7 @@ extension _MoFormWorkOrders on _MOFormViewPageState {
                               : () async {
                                   setDialogState(() {
                                     isWorkOrder = true;
+                                    errorMessage = '';
                                   });
                                   if (formKey.currentState?.validate() ??
                                       false) {
@@ -349,28 +350,40 @@ extension _MoFormWorkOrders on _MOFormViewPageState {
                                             moItem[0]['product_uom_id'][0],
                                     };
 
-                                    final moFormService = MoFormService();
-                                    await moFormService.initializeClient();
-                                    final success = await moFormService
-                                        .updateWorkOrderDetails(updatedDetails);
-                                    if (success) {
-                                      // The new work order, and whatever
-                                      // it changed on the order.
-                                      await _pullToRefresh();
-                                      if (!context.mounted) return;
-                                      Navigator.of(context).pop();
-                                    } else {
-                                      if (!context.mounted) return;
-                                      setDialogState(() {
-                                        errorMessage =
-                                            "You cannot create cyclic dependency";
-                                      });
-                                      setDialogState(() {
-                                        isWorkOrder = false;
-                                      });
-                                      Navigator.of(context).pop();
-                                      _showAddWorkOrderDialog(context, bloc);
+                                    final moFormService = _bloc.moFormService;
+                                    try {
+                                      await moFormService.initializeClient();
+                                      await moFormService
+                                          .updateWorkOrderDetails(
+                                            updatedDetails,
+                                          );
+                                    } catch (e) {
+                                      // The dialog stays open with what was
+                                      // entered, and says why; the page does
+                                      // when it was cancelled meanwhile.
+                                      isWorkOrder = false;
+                                      errorMessage = odooErrorMessage(
+                                        e,
+                                        fallback:
+                                            'Could not add the work order. '
+                                            'Please try again.',
+                                      );
+                                      if (context.mounted) {
+                                        setDialogState(() {});
+                                      } else if (mounted) {
+                                        CustomSnackbar.showError(
+                                          this.context,
+                                          errorMessage,
+                                        );
+                                      }
+                                      return;
                                     }
+                                    // The new work order, and whatever
+                                    // it changed on the order.
+                                    await _pullToRefresh();
+                                    isWorkOrder = false;
+                                    if (!context.mounted) return;
+                                    Navigator.of(context).pop();
                                   } else {
                                     setDialogState(() {
                                       isWorkOrder = false;
@@ -450,7 +463,7 @@ extension _MoFormWorkOrders on _MOFormViewPageState {
       _update(() {
         errorMessage = '';
       });
-      _showAddWorkOrderDialog(context, bloc);
+      _showAddWorkOrderDialog(context);
     }
 
     // Heading stays outside the Expanded below, so it stays pinned at the
@@ -506,7 +519,13 @@ extension _MoFormWorkOrders on _MOFormViewPageState {
         ),
         const SizedBox(height: 12),
         Expanded(
-          child: workOrders.isEmpty
+          child: workOrders.isEmpty && _workOrdersError != null
+              ? MoSectionError(
+                  title: MoFormSection.workOrders.loadFailedTitle,
+                  message: _workOrdersError!,
+                  onRetry: _retryLoad,
+                )
+              : workOrders.isEmpty
               ? Container(
                   margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
                   width: double.infinity,
@@ -870,54 +889,42 @@ extension _MoFormWorkOrders on _MOFormViewPageState {
                                         label: 'Start',
                                         filled: true,
                                         loading: isStartLoading[index],
-                                        onPressed: () async {
-                                          _update(() {
-                                            isStartLoading[index] = true;
-                                          });
-                                          await _handleStartWorkOrder(
+                                        onPressed: () => _runWorkOrderAction(
+                                          index,
+                                          () => isStartLoading,
+                                          () => _handleStartWorkOrder(
                                             bloc,
                                             workOrder,
-                                          );
-                                          _update(() {
-                                            isStartLoading[index] = false;
-                                          });
-                                        },
+                                          ),
+                                        ),
                                       ),
                                     ] else ...[
                                       _workOrderActionButton(
                                         label: 'Pause',
                                         filled: false,
                                         loading: isPauseLoading[index],
-                                        onPressed: () async {
-                                          _update(() {
-                                            isPauseLoading[index] = true;
-                                          });
-                                          await _handlePauseWorkOrder(
+                                        onPressed: () => _runWorkOrderAction(
+                                          index,
+                                          () => isPauseLoading,
+                                          () => _handlePauseWorkOrder(
                                             bloc,
                                             workOrder,
-                                          );
-                                          _update(() {
-                                            isPauseLoading[index] = false;
-                                          });
-                                        },
+                                          ),
+                                        ),
                                       ),
                                       const SizedBox(width: 8),
                                       _workOrderActionButton(
                                         label: 'Done',
                                         filled: true,
                                         loading: isDoneLoading[index],
-                                        onPressed: () async {
-                                          _update(() {
-                                            isDoneLoading[index] = true;
-                                          });
-                                          await _handleStopWorkOrder(
+                                        onPressed: () => _runWorkOrderAction(
+                                          index,
+                                          () => isDoneLoading,
+                                          () => _handleStopWorkOrder(
                                             bloc,
                                             workOrder,
-                                          );
-                                          _update(() {
-                                            isDoneLoading[index] = false;
-                                          });
-                                        },
+                                          ),
+                                        ),
                                       ),
                                     ],
                                   ],
@@ -1005,90 +1012,101 @@ extension _MoFormWorkOrders on _MOFormViewPageState {
     }
   }
 
-  /// Starts timer + calls backend to mark work order as in progress
+  /// Runs a work order button's [action] with its loader on.
+  ///
+  /// [flags] is asked again afterwards: a reload meanwhile replaces the list,
+  /// and can make it shorter.
+  Future<void> _runWorkOrderAction(
+    int index,
+    List<bool> Function() flags,
+    Future<void> Function() action,
+  ) async {
+    _update(() {
+      flags()[index] = true;
+    });
+    await action();
+    if (!mounted) return;
+    _update(() {
+      final current = flags();
+      if (index < current.length) current[index] = false;
+    });
+  }
+
+  /// Shows why Odoo did not accept a work order button.
+  void _showWorkOrderError(Object error, String fallback) {
+    if (!mounted) return;
+    CustomSnackbar.showError(
+      context,
+      odooErrorMessage(error, fallback: fallback),
+    );
+  }
+
+  /// Re-reads the work orders after a button Odoo accepted, then the rest of
+  /// the order, which it can change too: its state and dates, the components.
+  Future<void> _refreshAfterWorkOrderAction(MoFormBloc bloc) async {
+    if (!mounted) return;
+    await _refreshWorkOrders();
+    if (!bloc.isClosed) bloc.add(RefreshMoFormData(_moId));
+  }
+
+  /// Calls backend to mark work order as in progress, then starts its timer.
+  /// When Odoo refuses, its reason is shown and the timer is left alone.
   Future<void> _handleStartWorkOrder(
     MoFormBloc bloc,
     MoWorkOrder workOrder,
   ) async {
+    final odooMoService = bloc.moFormService;
     try {
-      final odooMoService = MoFormService();
       await odooMoService.initializeClient();
-      final moId = int.parse(widget.moItem['id'].toString());
-      final backendDuration = _parseDurationFromBackend(
-        workOrder.formattedDuration,
-      );
-
-      final success = await odooMoService.startWorkOrder(moId, workOrder.id);
-      if (success) {
-        await _timerService.startWorkOrder(
-          workOrder.id,
-          baseDuration: backendDuration,
-        );
-
-        await _refreshWorkOrders();
-        // Starting a work order moves the order to In Progress and can change
-        // its dates and component reservation — refresh the rest of the screen.
-        bloc.add(RefreshMoFormData(moId));
-      } else {
-        if (mounted) {
-          CustomSnackbar.showError(context, 'Failed to start work order');
-        }
-      }
+      await odooMoService.startWorkOrder(_moId, workOrder.id);
     } catch (e) {
-      if (mounted) {
-        CustomSnackbar.showError(
-          context,
-          odooErrorMessage(
-            e,
-            fallback: 'Could not start the work order. Please try again.',
-          ),
-        );
-      }
+      _showWorkOrderError(
+        e,
+        'Could not start the work order. Please try again.',
+      );
+      return;
     }
+
+    await _timerService.startWorkOrder(
+      workOrder.id,
+      baseDuration: _parseDurationFromBackend(workOrder.formattedDuration),
+    );
+    await _refreshAfterWorkOrderAction(bloc);
   }
 
-  /// Pauses timer + calls backend pause endpoint
+  /// Calls backend pause endpoint, then stops the timer. When Odoo refuses, its
+  /// reason is shown and the timer keeps running.
   Future<void> _handlePauseWorkOrder(
     MoFormBloc bloc,
     MoWorkOrder workOrder,
   ) async {
+    final odooMoService = bloc.moFormService;
     try {
-      final odooMoService = MoFormService();
       await odooMoService.initializeClient();
-      final moId = int.parse(widget.moItem['id'].toString());
-
       // Awaited: refreshing before the server has applied the pause re-read
       // the work order as still running.
-      await odooMoService.pauseWorkOrder(moId, workOrder.id);
-
-      _timerService.stopWorkOrder(workOrder.id);
-      _update(() {
-        isRealUpdate = List.filled(workOrders.length, true);
-      });
-      await _refreshWorkOrders();
-      bloc.add(RefreshMoFormData(moId));
+      await odooMoService.pauseWorkOrder(_moId, workOrder.id);
     } catch (e) {
-      if (mounted) {
-        CustomSnackbar.showError(
-          context,
-          odooErrorMessage(
-            e,
-            fallback: 'Could not pause the work order. Please try again.',
-          ),
-        );
-      }
+      _showWorkOrderError(
+        e,
+        'Could not pause the work order. Please try again.',
+      );
+      return;
     }
+
+    await _stopTimerOf(workOrder);
+    await _refreshAfterWorkOrderAction(bloc);
   }
 
-  /// Stops timer + marks work order as done in backend
+  /// Marks work order as done in backend, then stops its timer. When Odoo
+  /// refuses, its reason is shown and the timer keeps running.
   Future<void> _handleStopWorkOrder(
     MoFormBloc bloc,
     MoWorkOrder workOrder,
   ) async {
+    final odooMoService = bloc.moFormService;
     try {
-      final odooMoService = MoFormService();
       await odooMoService.initializeClient();
-      final moId = int.parse(widget.moItem['id'].toString());
 
       // Quality checks Odoo still wants done are done first, here, instead of
       // Odoo refusing the finish ("…using the Shop Floor").
@@ -1107,26 +1125,27 @@ extension _MoFormWorkOrders on _MOFormViewPageState {
 
       // Awaited: refreshing before the server has applied "Done" re-read the
       // work order as still open.
-      await odooMoService.stopWorkOrder(moId, workOrder.id);
-
-      _timerService.stopWorkOrder(workOrder.id);
-      _update(() {
-        isRealUpdate = List.filled(workOrders.length, true);
-      });
-      await _refreshWorkOrders();
-      // Finishing a work order can finish the order and consume components.
-      bloc.add(RefreshMoFormData(moId));
+      await odooMoService.stopWorkOrder(_moId, workOrder.id);
     } catch (e) {
-      if (mounted) {
-        CustomSnackbar.showError(
-          context,
-          odooErrorMessage(
-            e,
-            fallback: 'Could not finish the work order. Please try again.',
-          ),
-        );
-      }
+      _showWorkOrderError(
+        e,
+        'Could not finish the work order. Please try again.',
+      );
+      return;
     }
+
+    await _stopTimerOf(workOrder);
+    await _refreshAfterWorkOrderAction(bloc);
+  }
+
+  /// Stops the timer of [workOrder], whose real duration then shows a loader
+  /// until Odoo's own has been read.
+  Future<void> _stopTimerOf(MoWorkOrder workOrder) async {
+    await _timerService.stopWorkOrder(workOrder.id);
+    if (!mounted) return;
+    _update(() {
+      isRealUpdate = List.filled(workOrders.length, true);
+    });
   }
 
   /// The work order's quality checks, to do them before finishing it (Odoo's

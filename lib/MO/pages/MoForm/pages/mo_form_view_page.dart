@@ -11,9 +11,11 @@ import 'package:hive_ce/hive.dart';
 import 'package:hugeicons/hugeicons.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../../../BoM/widgets/bom_state_view.dart';
 import '../../../../Dashboard/services/settings_storage_service.dart';
 import '../../../services/mo_dates.dart';
 import '../../../services/mo_display.dart';
+import '../../../widgets/mo_page_error.dart';
 import '../../../widgets/shimmer_form_loading.dart';
 import '../../MoList/service/hive/models.dart';
 import '../../MoList/service/mo_list_service.dart';
@@ -164,6 +166,12 @@ class _MOFormViewPageState extends State<MOFormViewPage>
   /// compared by identity so only a genuinely new server load is copied.
   List<dynamic>? _syncedMoItem;
   List<MoWorkOrder>? _syncedWorkOrders;
+  Map<MoFormSection, String>? _syncedLoadErrors;
+
+  /// Why the work orders could not be read last time, by the bloc or by
+  /// [_refreshWorkOrders]; null when they were. [workOrders] then holds what
+  /// was read before.
+  String? _workOrdersError;
 
   /// True between dispatching [UpdateManufacturingDetails] and the BLoC
   /// reporting the write finished. Used to leave edit mode only once the
@@ -237,6 +245,29 @@ class _MOFormViewPageState extends State<MOFormViewPage>
     final done = Completer<void>();
     _bloc.add(RefreshMoFormData(_moId, done: done));
     await done.future;
+    if (!mounted) return;
+    // Not left to [_syncFromBloc]: a reload that finds nothing new is no new
+    // state, but it does settle an error [_refreshWorkOrders] left.
+    setState(
+      () => _workOrdersError = _bloc.state.loadErrors[MoFormSection.workOrders],
+    );
+  }
+
+  /// The Retry buttons: loads the order again, and what its dialogs pick from.
+  void _retryLoad() {
+    if (!_bloc.isClosed) _bloc.add(LoadMoFormData(_moId));
+  }
+
+  /// Whether something on screen could not be refreshed, so it may no longer
+  /// be true. A section with nothing to show says so itself, and scraps and
+  /// unbuilds do on their own pages.
+  bool _isOutOfDate(MoFormState state) {
+    final errors = state.loadErrors;
+    return (state.moItem.isNotEmpty &&
+            errors.containsKey(MoFormSection.order)) ||
+        (state.moveProducts.isNotEmpty &&
+            errors.containsKey(MoFormSection.components)) ||
+        (workOrders.isNotEmpty && _workOrdersError != null);
   }
 
   /// Re-reads the work orders in the background; [_applyWorkOrders] then starts
@@ -244,9 +275,7 @@ class _MOFormViewPageState extends State<MOFormViewPage>
   ///
   /// Skipped while editing, while a Start/Pause/Finish is in flight (its own
   /// refresh follows) and while a previous read is still running. A read that
-  /// fails comes back from [MoFormService.loadWorkOrders] as an empty list; that
-  /// is ignored rather than shown, or a dropped connection would blank the
-  /// table.
+  /// fails is ignored: the table stays as it is until the next one.
   Future<void> _syncWorkOrdersWithServer() async {
     if (!mounted || isEditing || _isSyncingWorkOrders || workOrders.isEmpty) {
       return;
@@ -262,8 +291,8 @@ class _MOFormViewPageState extends State<MOFormViewPage>
 
     _isSyncingWorkOrders = true;
     try {
-      final updated = await MoFormService().loadWorkOrders(moId);
-      if (!mounted || isEditing || updated.isEmpty) return;
+      final updated = await _bloc.moFormService.loadWorkOrders(moId);
+      if (!mounted || isEditing) return;
       setState(() => _applyWorkOrders(updated));
     } catch (_) {
       // Best effort: the table stays as it is until the next try.
@@ -316,15 +345,23 @@ class _MOFormViewPageState extends State<MOFormViewPage>
   // Data Loading & Refresh
   // ────────────────────────────────────────────────────────────────
 
-  /// Refreshes the list of work orders for current MO from backend
+  /// Refreshes the list of work orders for current MO from backend.
+  ///
+  /// Never throws: when they cannot be read, the ones on screen stay and
+  /// [_workOrdersError] says why.
   Future<void> _refreshWorkOrders() async {
-    final odooMoService = MoFormService();
-    await odooMoService.initializeClient();
-    final moId = int.parse(widget.moItem['id'].toString());
-    final updatedWorkOrders = await odooMoService.loadWorkOrders(moId);
-
-    if (mounted) {
+    final odooMoService = _bloc.moFormService;
+    try {
+      await odooMoService.initializeClient();
+      final updatedWorkOrders = await odooMoService.loadWorkOrders(_moId);
+      if (!mounted) return;
       setState(() => _applyWorkOrders(updatedWorkOrders));
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _workOrdersError = odooErrorMessage(e, fallback: 'Please try again.');
+        isRealUpdate = List.filled(workOrders.length, false);
+      });
     }
   }
 
@@ -347,6 +384,7 @@ class _MOFormViewPageState extends State<MOFormViewPage>
     isPauseLoading = resized(isPauseLoading);
     isDoneLoading = resized(isDoneLoading);
     isRealUpdate = List.filled(list.length, false);
+    _workOrdersError = null;
   }
 
   /// Copies what the bloc just loaded from the server into the page-level
@@ -365,12 +403,17 @@ class _MOFormViewPageState extends State<MOFormViewPage>
     final workOrdersChanged =
         state.moItem.isNotEmpty &&
         !identical(state.workOrders, _syncedWorkOrders);
-    if (!moChanged && !workOrdersChanged) return;
+    final errorsChanged = !identical(state.loadErrors, _syncedLoadErrors);
+    if (!moChanged && !workOrdersChanged && !errorsChanged) return;
     _syncedMoItem = state.moItem;
     _syncedWorkOrders = state.workOrders;
+    _syncedLoadErrors = state.loadErrors;
     setState(() {
       if (moChanged) moItem = _cloneMoItem(state.moItem);
       if (workOrdersChanged) _applyWorkOrders(state.workOrders);
+      if (workOrdersChanged || errorsChanged) {
+        _workOrdersError = state.loadErrors[MoFormSection.workOrders];
+      }
     });
   }
 
@@ -991,11 +1034,11 @@ class _MOFormViewPageState extends State<MOFormViewPage>
                         PopupMenuButton<String>(
                           // Its actions (Confirm, Cancel, Produce, Scrap…) act
                           // on the loaded MO, so keep it shut while the
-                          // shimmer is showing.
-                          enabled: !state.isLoading,
+                          // shimmer is showing, or it could not be loaded.
+                          enabled: !state.isLoading && state.moItem.isNotEmpty,
                           icon: Icon(
                             Icons.more_vert,
-                            color: state.isLoading
+                            color: state.isLoading || state.moItem.isEmpty
                                 ? (isDark ? Colors.grey[700] : Colors.black26)
                                 : (isDark ? Colors.grey[400] : Colors.black),
                             size: 20,
@@ -1229,6 +1272,15 @@ class _MOFormViewPageState extends State<MOFormViewPage>
                           },
                           onSelected: (value) {
                             if (value.startsWith(SmartTabAction.valuePrefix)) {
+                              // These pages are built from the lists.
+                              final missing = _missingSection(state, const [
+                                MoFormSection.components,
+                                MoFormSection.workOrders,
+                              ]);
+                              if (missing != null) {
+                                CustomSnackbar.showError(context, missing);
+                                return;
+                              }
                               for (final tab in smartTabActions(state)) {
                                 if (tab.value == value) {
                                   openSmartTab(context, tab);
@@ -1263,6 +1315,13 @@ class _MOFormViewPageState extends State<MOFormViewPage>
                                 _showUnbuildDialog(context, state);
                                 break;
                               case 'scrap':
+                                final missing = _missingSection(state, const [
+                                  MoFormSection.scrapProducts,
+                                ]);
+                                if (missing != null) {
+                                  CustomSnackbar.showError(context, missing);
+                                  break;
+                                }
                                 showDialog(
                                   context: context,
                                   builder: (context) => ScrapProductsDialog(
@@ -1298,13 +1357,24 @@ class _MOFormViewPageState extends State<MOFormViewPage>
                 // an action (Produce, Unbuild, a work order button…) keeps the
                 // form on screen under a progress bar, instead of blanking it
                 // for as long as the server takes.
-                body: !_initialLoadDone && state.moItem.isEmpty
+                body:
+                    state.moItem.isEmpty &&
+                        (!_initialLoadDone || state.isLoading)
                     ? Container(
                         width: double.infinity,
                         color: isDark
                             ? const Color(0xFF121212)
                             : const Color(0xFFF8FAFB),
                         child: const LoadingFormShimmer(itemCount: 6),
+                      )
+                    // The order itself could not be loaded: an empty form
+                    // would read as an order with nothing in it.
+                    : state.moItem.isEmpty &&
+                          state.loadErrors.containsKey(MoFormSection.order)
+                    ? BomStateView.error(
+                        title: MoFormSection.order.loadFailedTitle,
+                        message: state.loadErrors[MoFormSection.order]!,
+                        onAction: _retryLoad,
                       )
                     : SafeArea(
                         top: false,
@@ -1336,6 +1406,10 @@ class _MOFormViewPageState extends State<MOFormViewPage>
                                         crossAxisAlignment:
                                             CrossAxisAlignment.start,
                                         children: [
+                                          if (!isEditing && _isOutOfDate(state))
+                                            MoOutOfDateNotice(
+                                              onRetry: _retryLoad,
+                                            ),
                                           Container(
                                             margin: const EdgeInsets.fromLTRB(
                                               16,
@@ -2016,6 +2090,12 @@ class _MOFormViewPageState extends State<MOFormViewPage>
                                                                         ),
                                                                       );
                                                                 },
+                                                                loadError:
+                                                                    state
+                                                                        .loadErrors[MoFormSection
+                                                                        .components],
+                                                                onRetry:
+                                                                    _retryLoad,
                                                                 onConsumeUpdated:
                                                                     (
                                                                       productMoveId,

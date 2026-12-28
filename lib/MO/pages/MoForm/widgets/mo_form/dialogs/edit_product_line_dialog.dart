@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:loading_animation_widget/loading_animation_widget.dart';
 import '../../../../../../globals.dart';
+import '../../../../../../shared/widgets/confirmation_dialog_widget.dart';
 import '../../../../../../shared/widgets/edit_dropdown_field.dart';
 import '../../../../../../shared/widgets/field_label.dart';
 
@@ -15,10 +16,11 @@ import '../../../../../../shared/widgets/mobo/mobo_theme.dart';
 /// Features:
 /// • Pre-filled product selection (dropdown) and quantities
 /// • Allows changing product, "To Consume" quantity, and (if not draft) produced "Quantity"
-/// • "Delete" button to remove the line entirely
+/// • "Delete" button to remove the line entirely, after asking to confirm
 /// • Validates product selection
 /// • Shows loading indicator during save/delete
-/// • Calls `onSave` or `onDelete` callbacks and closes dialog
+/// • Calls `onSave` or `onDelete` and waits for it: closed when it went through,
+///   left open with what was entered, and the reason, when it did not
 class EditProductLineDialog extends StatefulWidget {
   final StockMove product;
   final int index;
@@ -27,10 +29,12 @@ class EditProductLineDialog extends StatefulWidget {
 
   /// Callback when user saves changes
   /// Parameters: (newProductId, newProductName, newQuantity, newToConsume)
-  final Function(int, String, double, double) onSave;
+  /// Completes with why it could not be saved, or null when it was.
+  final Future<String?> Function(int, String, double, double) onSave;
 
-  /// Callback when user wants to delete this line
-  final Function() onDelete;
+  /// Callback when the user confirmed deleting this line. Completes with why it
+  /// could not be deleted, or null when it was.
+  final Future<String?> Function() onDelete;
 
   /// Opens the line's lot/serial numbers. Offered for tracked components,
   /// whose consumed quantity comes from those lots rather than being typed.
@@ -54,6 +58,7 @@ class EditProductLineDialog extends StatefulWidget {
 class _EditProductLineDialogState extends State<EditProductLineDialog> {
   final TextEditingController qtyController = TextEditingController();
   final TextEditingController qtyToConsumeController = TextEditingController();
+  final ScrollController _scrollController = ScrollController();
   int? selectedMo;
   String? selectedMoName;
   String errorMessage = '';
@@ -67,6 +72,14 @@ class _EditProductLineDialogState extends State<EditProductLineDialog> {
     qtyToConsumeController.text = widget.product.toConsume.toString();
     selectedMo = widget.product.productId?[0];
     selectedMoName = widget.product.productId?[1];
+  }
+
+  @override
+  void dispose() {
+    qtyController.dispose();
+    qtyToConsumeController.dispose();
+    _scrollController.dispose();
+    super.dispose();
   }
 
   /// Whether any field actually differs from the stock move this dialog
@@ -107,9 +120,74 @@ class _EditProductLineDialogState extends State<EditProductLineDialog> {
       ? value.toStringAsFixed(0)
       : value.toString();
 
+  /// Saves the line and waits for Odoo's answer.
+  Future<void> _save() async {
+    // Re-checked here rather than trusting `_canSave` from when the button was
+    // built — a rapid clear-then-tap can null the selection in between, and a
+    // bare `!` on that crashes.
+    final productId = selectedMo;
+    if (productId == null || isLoading || !_canSave) return;
+
+    setState(() {
+      isLoading = true;
+      errorMessage = '';
+    });
+    final error = await widget.onSave(
+      productId,
+      selectedMoName ?? 'Unnamed',
+      double.tryParse(qtyController.text.trim()) ?? 0.0,
+      double.tryParse(qtyToConsumeController.text.trim()) ?? 0.0,
+    );
+    if (!mounted) return;
+    if (error == null) {
+      Navigator.of(context).pop();
+    } else {
+      _showError(error);
+    }
+  }
+
+  /// Asks first, then deletes the line; the question stays up, its button
+  /// loading, until Odoo has answered.
+  Future<void> _delete() async {
+    final name = widget.product.productId?[1]?.toString() ?? 'This component';
+    String? error;
+    final deleted = await ConfirmationDialogWidget.show(
+      context: context,
+      title: 'Delete Component?',
+      subTitle: '$name will be removed from this manufacturing order.',
+      negativeButtonText: 'Cancel',
+      positiveButtonText: 'Delete',
+      busyLabel: 'Deleting...',
+      onConfirm: () async {
+        error = await widget.onDelete();
+        return error == null;
+      },
+    );
+    if (!mounted) return;
+    if (deleted == true) {
+      Navigator.of(context).pop();
+    } else if (error != null) {
+      _showError(error!);
+    }
+  }
+
+  /// Shows why the line was not changed, above the fields and in view.
+  void _showError(String message) {
+    setState(() {
+      isLoading = false;
+      errorMessage = message;
+    });
+    if (_scrollController.hasClients) _scrollController.jumpTo(0);
+  }
+
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) =>
+      // A request in flight is not walked away from halfway.
+      PopScope(canPop: !isLoading, child: _buildDialog(context));
+
+  Widget _buildDialog(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final height = MediaQuery.of(context).size.height;
     return AlertDialog(
       backgroundColor: MoboTheme.surface(isDark),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
@@ -163,22 +241,29 @@ class _EditProductLineDialogState extends State<EditProductLineDialog> {
       ),
       content: SizedBox(
         // Dynamic height: larger when error is shown or when Quantity field is visible
-        height: errorMessage.isNotEmpty
-            ? MediaQuery.of(context).size.height * 0.32
-            : (widget.isDraft
-                  ? MediaQuery.of(context).size.height * 0.23
-                  : (_isTracked
-                        // Room for the lot/serial block and its button.
-                        ? MediaQuery.of(context).size.height * 0.5
-                        : MediaQuery.of(context).size.height * 0.30)),
+        height:
+            (widget.isDraft
+                ? height * 0.23
+                : (_isTracked
+                      // Room for the lot/serial block and its button.
+                      ? height * 0.5
+                      : height * 0.30)) +
+            (errorMessage.isNotEmpty ? height * 0.09 : 0),
         width: MediaQuery.of(context).size.width * 0.9,
         child: Stack(
           children: [
             SingleChildScrollView(
+              controller: _scrollController,
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   SizedBox(height: 10),
+
+                  // Why the last save or delete did not go through
+                  if (errorMessage.isNotEmpty) ...[
+                    MoInlineMessage(text: errorMessage),
+                    const SizedBox(height: 16),
+                  ],
 
                   // ─── Product Selection ────────────────────────────────────────
                   Column(
@@ -333,29 +418,20 @@ class _EditProductLineDialogState extends State<EditProductLineDialog> {
                     ),
                   ],
                   const SizedBox(height: 16),
-
-                  // Error display
-                  if (errorMessage.isNotEmpty)
-                    Text(
-                      errorMessage,
-                      style: TextStyle(
-                        color: Colors.red,
-                        fontWeight: FontWeight.bold,
-                        fontSize: 16,
-                      ),
-                    ),
                 ],
               ),
             ),
 
-            // Loading overlay during save/delete
+            // Loading overlay during save; the fields stay as they are
             if (isLoading)
-              Container(
-                alignment: Alignment.center,
-                padding: const EdgeInsets.all(16),
-                child: LoadingAnimationWidget.staggeredDotsWave(
-                  color: AppStyle.primaryColor,
-                  size: 50,
+              Positioned.fill(
+                child: AbsorbPointer(
+                  child: Center(
+                    child: LoadingAnimationWidget.staggeredDotsWave(
+                      color: AppStyle.primaryColor,
+                      size: 50,
+                    ),
+                  ),
                 ),
               ),
           ],
@@ -367,18 +443,7 @@ class _EditProductLineDialogState extends State<EditProductLineDialog> {
             // ─── Delete Button ─────────────────────────────────────────────
             Expanded(
               child: OutlinedButton.icon(
-                onPressed: () async {
-                  setState(() {
-                    isLoading = true;
-                  });
-                  widget.onDelete();
-                  if (context.mounted) {
-                    Navigator.of(context).pop();
-                  }
-                  setState(() {
-                    isLoading = false;
-                  });
-                },
+                onPressed: isLoading ? null : _delete,
                 label: Text(
                   'Delete',
                   style: TextStyle(
@@ -403,39 +468,7 @@ class _EditProductLineDialogState extends State<EditProductLineDialog> {
             // actually differs from the stock move this dialog opened with.
             Expanded(
               child: ElevatedButton.icon(
-                onPressed: !_canSave
-                    ? null
-                    : () async {
-                        // Re-checked here rather than trusting `_canSave` from this
-                        // closure's creation time — a rapid clear-then-tap can null
-                        // the selection in between, and a bare `!` on that crashes.
-                        final productId = selectedMo;
-                        if (productId == null) return;
-
-                        final enteredQty =
-                            double.tryParse(qtyController.text.trim()) ?? 0.0;
-                        final enteredToConsumeQty =
-                            double.tryParse(
-                              qtyToConsumeController.text.trim(),
-                            ) ??
-                            0.0;
-                        setState(() {
-                          isLoading = true;
-                          errorMessage = '';
-                        });
-                        widget.onSave(
-                          productId,
-                          selectedMoName ?? 'Unnamed',
-                          enteredQty,
-                          enteredToConsumeQty,
-                        );
-                        if (context.mounted) {
-                          Navigator.of(context).pop();
-                        }
-                        setState(() {
-                          isLoading = false;
-                        });
-                      },
+                onPressed: _canSave && !isLoading ? _save : null,
                 label: Text(
                   'Save',
                   style: TextStyle(

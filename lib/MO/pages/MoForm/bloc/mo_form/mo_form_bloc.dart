@@ -89,17 +89,27 @@ class MoFormBloc extends Bloc<MoFormEvent, MoFormState> {
   /// Adds [event] and completes once the BLoC is done with it — the first
   /// state that is no longer loading — with whether it went through.
   ///
-  /// For a dialog whose button keeps loading until Odoo has answered (Scrap,
-  /// Add a component) and that stays open, with what was entered, when it
-  /// fails; the page's snackbar says why.
-  Future<bool> addAndWait(MoFormEvent event) async {
+  /// For a dialog whose button keeps loading until Odoo has answered (Scrap)
+  /// and that stays open, with what was entered, when it fails; the page's
+  /// snackbar says why.
+  Future<bool> addAndWait(MoFormEvent event) async =>
+      await addAndWaitForError(event) == null;
+
+  /// Like [addAndWait], but completes with why it did not go through, for a
+  /// dialog that shows the reason itself. Null when it went through.
+  Future<String?> addAndWaitForError(MoFormEvent event) async {
+    const fallback = 'Something went wrong. Please try again.';
+    if (isClosed) return fallback;
     final done = stream.firstWhere((s) => !s.isLoading);
     add(event);
     try {
       final settled = await done.timeout(const Duration(minutes: 2));
-      return settled.errorMessage.isEmpty;
+      return settled.errorMessage.isEmpty ? null : settled.errorMessage;
+    } on TimeoutException catch (e) {
+      return odooErrorMessage(e, fallback: fallback);
     } catch (_) {
-      return false;
+      // The page was closed before Odoo answered.
+      return fallback;
     }
   }
 
@@ -148,24 +158,44 @@ class MoFormBloc extends Bloc<MoFormEvent, MoFormState> {
             ),
       );
     } catch (e) {
+      final hasOrder = state.moItem.isNotEmpty;
       emit(
         state.copyWith(
           isLoading: false,
-          errorMessage: odooErrorMessage(
-            e,
-            fallback:
-                'Could not load this manufacturing order. Please try again.',
-          ),
+          // With nothing on screen the page itself says so, with a Retry.
+          loadErrors: hasOrder
+              ? null
+              : {
+                  ...state.loadErrors,
+                  MoFormSection.order: odooErrorMessage(
+                    e,
+                    fallback: 'Please try again.',
+                  ),
+                },
+          errorMessage: hasOrder
+              ? odooErrorMessage(
+                  e,
+                  fallback:
+                      'Could not load this manufacturing order. Please try '
+                      'again.',
+                )
+              : null,
         ),
       );
       return;
     }
 
-    // Behind the form already on screen; each loader answers [] on failure.
+    // Behind the form already on screen; each loader answers [] on failure,
+    // which must not take away what an earlier load brought in.
     try {
       final products = await moFormService.loadProducts();
       final lostReason = await moFormService.loadLostReason();
-      emit(state.copyWith(products: products, lostReason: lostReason));
+      emit(
+        state.copyWith(
+          products: products.isEmpty ? null : products,
+          lostReason: lostReason.isEmpty ? null : lostReason,
+        ),
+      );
       _serverStamp = await moFormService.loadMoStamp(event.moId);
     } catch (_) {
       // The form is already shown; these lists load again with it.
@@ -183,16 +213,54 @@ class MoFormBloc extends Bloc<MoFormEvent, MoFormState> {
   /// that was Done with every component still reading "Consumed 0.00".
   ///
   /// Loaded one after another: they share a single Odoo session.
+  ///
+  /// Never throws: a section that cannot be read is left out of the snapshot,
+  /// with the reason in [_MoSnapshot.errors], and the others are still read. So
+  /// an action that went through is not reported as failed because the reload
+  /// after it did.
   Future<_MoSnapshot> _readMo(int moId) async {
-    final moItem = await moFormService.loadMo(moId);
-    final moveProducts = await moFormService.loadProductMoves(moId);
-    final workOrders = await moFormService.loadWorkOrders(moId);
-    final scrapProduct = await moFormService.loadStockScrap(moId);
-    final unbuildOrders = await moFormService.loadUnbuildOrders(moId);
-    final productScrap = await moFormService.loadProductScrap(
-      moItem,
-      moveProducts,
+    final errors = <MoFormSection, String>{};
+    Future<T?> read<T>(MoFormSection section, Future<T> Function() load) async {
+      try {
+        return await load();
+      } catch (e) {
+        errors[section] = odooErrorMessage(e, fallback: 'Please try again.');
+        return null;
+      }
+    }
+
+    final moItem = await read(
+      MoFormSection.order,
+      () => moFormService.loadMo(moId),
     );
+    // Without a connection every further read would only wait to fail as well.
+    if (moItem == null) return _MoSnapshot(errors: errors);
+
+    final moveProducts = await read(
+      MoFormSection.components,
+      () => moFormService.loadProductMoves(moId),
+    );
+    final workOrders = await read(
+      MoFormSection.workOrders,
+      () => moFormService.loadWorkOrders(moId),
+    );
+    final scrapProduct = await read(
+      MoFormSection.scraps,
+      () => moFormService.loadStockScrap(moId),
+    );
+    final unbuildOrders = await read(
+      MoFormSection.unbuilds,
+      () => moFormService.loadUnbuildOrders(moId),
+    );
+    final productScrap = await read(MoFormSection.scrapProducts, () async {
+      // What can be scrapped follows from the components.
+      if (moveProducts == null) return null;
+      return moFormService.loadProductScrap(moItem, moveProducts);
+    });
+    final componentsError = errors[MoFormSection.components];
+    if (componentsError != null) {
+      errors[MoFormSection.scrapProducts] = componentsError;
+    }
     return _MoSnapshot(
       moItem: moItem,
       moveProducts: moveProducts,
@@ -200,6 +268,7 @@ class MoFormBloc extends Bloc<MoFormEvent, MoFormState> {
       scrapProduct: scrapProduct,
       unbuildOrders: unbuildOrders,
       productScrap: productScrap,
+      errors: errors,
     );
   }
 
@@ -226,7 +295,8 @@ class MoFormBloc extends Bloc<MoFormEvent, MoFormState> {
   int get _currentMoId =>
       state.moItem.isNotEmpty ? int.parse(state.moItem[0]['id'].toString()) : 0;
 
-  /// Silent full reload (no shimmer). A failed reload keeps what is on screen.
+  /// Silent full reload (no shimmer). A failed reload keeps what is on screen
+  /// and says so in [MoFormState.loadErrors].
   Future<void> _onRefreshMoFormData(
     RefreshMoFormData event,
     Emitter<MoFormState> emit,
@@ -234,7 +304,7 @@ class MoFormBloc extends Bloc<MoFormEvent, MoFormState> {
     try {
       await moFormService.initializeClient();
       final data = await _readMo(event.moId);
-      if (data.moItem.isNotEmpty) emit(data.applyTo(state));
+      if (data.moItem?.isNotEmpty ?? true) emit(data.applyTo(state));
     } catch (_) {
     } finally {
       final done = event.done;
@@ -910,11 +980,11 @@ class MoFormBloc extends Bloc<MoFormEvent, MoFormState> {
     // and opens Unbuild/Scrap for the produced product, so all of it is
     // re-read, not just the header and the components.
     final snapshot = await _readMo(moId);
+    final orderError = snapshot.errors[MoFormSection.order];
     var fresh = snapshot.applyTo(state);
-    // The loaders swallow errors and answer with an empty list; blanking the
-    // form (and the Lot/Serial field with it) because a reload hiccuped would
-    // be worse than showing the last known order.
-    if (snapshot.moItem.isEmpty && state.moItem.isNotEmpty) {
+    // Blanking the form (and the Lot/Serial field with it) because a reload
+    // came back empty would be worse than showing the last known order.
+    if (fresh.moItem.isEmpty && state.moItem.isNotEmpty) {
       fresh = fresh.copyWith(moItem: state.moItem);
     }
 
@@ -928,6 +998,8 @@ class MoFormBloc extends Bloc<MoFormEvent, MoFormState> {
         ];
         final stillOpen =
             expectDone &&
+            // The order as it was before says nothing about it now.
+            orderError == null &&
             fresh.moItem.isNotEmpty &&
             fresh.moItem.first is Map &&
             !const {
@@ -942,7 +1014,10 @@ class MoFormBloc extends Bloc<MoFormEvent, MoFormState> {
             errorMessage: stillOpen
                 ? 'The order is not done yet. Check its Lot/Serial Number '
                       'and press Produce All again.'
-                : null,
+                : (orderError == null
+                      ? null
+                      : 'Could not refresh the manufacturing order. '
+                            '$orderError'),
             ordersToOpen: toOpen.isEmpty ? null : toOpen,
             successMessage: toOpen.isEmpty
                 ? null
@@ -1270,9 +1345,16 @@ class MoFormBloc extends Bloc<MoFormEvent, MoFormState> {
       if (previous == null || previous == stamp) return;
 
       final data = await _readMo(event.moId);
-      // A reload that came back empty (a dropped connection) keeps what is on
-      // screen, as does one that raced an action started meanwhile.
-      if (data.moItem.isEmpty || state.isLoading) return;
+      final order = data.moItem;
+      if (order == null) {
+        // A dropped connection: what is on screen stays, and the change is
+        // still there to be picked up by the next check.
+        _serverStamp = previous;
+        return;
+      }
+      // A reload that came back empty keeps what is on screen, as does one
+      // that raced an action started meanwhile.
+      if (order.isEmpty || state.isLoading) return;
       emit(data.applyTo(state));
     } catch (_) {
       // A background check: what is on screen stays, and the next one
@@ -1427,25 +1509,29 @@ class MoFormBloc extends Bloc<MoFormEvent, MoFormState> {
 }
 
 /// A fresh server-side copy of everything the MO screen shows, read together by
-/// [MoFormBloc._readMo] so an action refreshes all of it or none of it.
+/// [MoFormBloc._readMo]. A list that could not be read is null, with the reason
+/// in [errors].
 class _MoSnapshot {
-  final List<dynamic> moItem;
-  final List<StockMove> moveProducts;
-  final List<MoWorkOrder> workOrders;
-  final List<dynamic> scrapProduct;
-  final List<dynamic> unbuildOrders;
-  final List<Product> productScrap;
+  final List<dynamic>? moItem;
+  final List<StockMove>? moveProducts;
+  final List<MoWorkOrder>? workOrders;
+  final List<dynamic>? scrapProduct;
+  final List<dynamic>? unbuildOrders;
+  final List<Product>? productScrap;
+  final Map<MoFormSection, String> errors;
 
   const _MoSnapshot({
-    required this.moItem,
-    required this.moveProducts,
-    required this.workOrders,
-    required this.scrapProduct,
-    required this.unbuildOrders,
-    required this.productScrap,
+    this.moItem,
+    this.moveProducts,
+    this.workOrders,
+    this.scrapProduct,
+    this.unbuildOrders,
+    this.productScrap,
+    this.errors = const {},
   });
 
-  /// [state] with every server-backed list replaced by this snapshot's.
+  /// [state] with every server-backed list that was read replaced by this
+  /// snapshot's; the others keep what they had.
   MoFormState applyTo(MoFormState state) => state.copyWith(
     moItem: moItem,
     moveProducts: moveProducts,
@@ -1453,5 +1539,8 @@ class _MoSnapshot {
     scrapProduct: scrapProduct,
     unbuildOrders: unbuildOrders,
     productScrap: productScrap,
+    // Without the order the sections were not read again, so what was wrong
+    // with them still is.
+    loadErrors: moItem == null ? {...state.loadErrors, ...errors} : errors,
   );
 }

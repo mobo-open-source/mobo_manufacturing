@@ -4,8 +4,10 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:hugeicons/hugeicons.dart';
 
 import '../../../../../globals.dart';
+import '../../../../widgets/mo_page_error.dart';
 import '../../bloc/mo_form/mo_form_bloc.dart';
 import '../../bloc/mo_form/mo_form_event.dart';
+import '../../bloc/mo_form/mo_form_state.dart';
 import '../../models/product.dart';
 import '../../models/stock_move.dart';
 import '../mo_table_card.dart';
@@ -30,6 +32,7 @@ import 'dialogs/edit_product_line_dialog.dart';
 ///   selected; tapping it opens their lot/serial numbers (Odoo's *Details* popup)
 /// • "+ Add a line" button to create new component lines
 /// • Empty state when the MO has no components yet
+/// • The reason and a Retry button when they could not be loaded
 /// • Conditional visibility based on MO state (draft, done, cancelled)
 ///
 /// Odoo 19 removed the boolean "Consumed" checkbox from the MO Components list
@@ -58,6 +61,13 @@ class ProductTableWidget extends StatelessWidget {
   /// Unused on Odoo 19+, where the toggle column is not rendered.
   final Function(int, bool) onConsumeUpdated;
 
+  /// Why the components could not be loaded, or null when they were. Shown
+  /// instead of the empty state: the order may well have components.
+  final String? loadError;
+
+  /// Loads the order again, from the Retry button under [loadError].
+  final VoidCallback? onRetry;
+
   const ProductTableWidget({
     super.key,
     required this.moveProducts,
@@ -69,6 +79,8 @@ class ProductTableWidget extends StatelessWidget {
     required this.onAddProductLine,
     required this.onConsumeUpdated,
     this.serverMajorVersion = 0,
+    this.loadError,
+    this.onRetry,
   });
 
   /// Odoo 19 dropped the boolean Consumed column from MO components.
@@ -127,20 +139,18 @@ class ProductTableWidget extends StatelessWidget {
         index: index,
         products: products,
         isDraft: isDraft,
-        onSave: (productId, productName, quantity, toConsume) {
-          moFormBloc.add(
-            UpdateProductMove(
-              productMoveId: product.id,
-              productId: productId,
-              productName: productName,
-              quantity: quantity,
-              toConsume: toConsume,
+        onSave: (productId, productName, quantity, toConsume) =>
+            moFormBloc.addAndWaitForError(
+              UpdateProductMove(
+                productMoveId: product.id,
+                productId: productId,
+                productName: productName,
+                quantity: quantity,
+                toConsume: toConsume,
+              ),
             ),
-          );
-        },
-        onDelete: () {
-          moFormBloc.add(DeleteProductMove(product.id));
-        },
+        onDelete: () =>
+            moFormBloc.addAndWaitForError(DeleteProductMove(product.id)),
         onManageLots: product.isTracked
             ? () => _openLotsDialog(context, product)
             : null,
@@ -160,7 +170,7 @@ class ProductTableWidget extends StatelessWidget {
         isDraft: isDraft,
         onAdd: (productId, productName, toConsume, quantity) {
           final moId = int.parse(moFormBloc.state.moItem[0]['id'].toString());
-          return moFormBloc.addAndWait(
+          return moFormBloc.addAndWaitForError(
             AddProductToLine(
               moId: moId,
               productId: productId,
@@ -234,7 +244,13 @@ class ProductTableWidget extends StatelessWidget {
         const SizedBox(height: 12),
         Expanded(
           child: moveProducts.isEmpty
-              ? _buildEmptyState(context, isDark, canAddLine)
+              ? (loadError == null
+                    ? _buildEmptyState(context, isDark, canAddLine)
+                    : MoSectionError(
+                        title: MoFormSection.components.loadFailedTitle,
+                        message: loadError!,
+                        onRetry: onRetry,
+                      ))
               : Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 12),
                   child: SingleChildScrollView(

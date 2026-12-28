@@ -29,7 +29,11 @@ import 'mo_production_service.dart';
 /// • Blocking/unblocking work centers during production
 ///
 /// All methods use `CompanySessionManager.callKwWithCompany` for authenticated Odoo RPC calls.
-/// Most methods return empty lists or `false` on any exception (silent failure pattern).
+///
+/// What the order itself is made of (its header, components, work orders, scraps
+/// and unbuilds) and every action on it throw when Odoo refuses or cannot be
+/// reached, so the screen can say why (see [odooErrorMessage]). The lists behind
+/// the pickers (products, users, work centers…) still come back empty.
 class MoFormService {
   int? userId;
   int? companyId;
@@ -64,50 +68,48 @@ class MoFormService {
   }
 
   /// Loads all raw material stock moves (components) for a given manufacturing order.
+  ///
+  /// Throws when they cannot be read; an empty list means the order has none.
   Future<List<StockMove>> loadProductMoves(int moId) async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      userId = prefs.getInt('userId') ?? 0;
-      // Only the ids: every other field of the order is read by [loadMo]
-      // already, and reading them all again (computed ones included) was a
-      // large part of the time the form took to open.
-      final mrp = await CompanySessionManager.callKwWithCompany({
-        'model': 'mrp.production',
-        'method': 'search_read',
-        'args': [
-          [
-            ['id', '=', moId],
-          ],
+    final prefs = await SharedPreferences.getInstance();
+    userId = prefs.getInt('userId') ?? 0;
+    // Only the ids: every other field of the order is read by [loadMo]
+    // already, and reading them all again (computed ones included) was a
+    // large part of the time the form took to open.
+    final mrp = await _call({
+      'model': 'mrp.production',
+      'method': 'search_read',
+      'args': [
+        [
+          ['id', '=', moId],
         ],
-        'kwargs': {
-          'fields': ['move_raw_ids'],
-        },
-      });
+      ],
+      'kwargs': {
+        'fields': ['move_raw_ids'],
+      },
+    });
 
-      if (mrp != null && mrp is List && mrp.isNotEmpty) {
-        final mrpRecord = mrp.first as Map<String, dynamic>;
+    if (mrp != null && mrp is List && mrp.isNotEmpty) {
+      final mrpRecord = mrp.first as Map<String, dynamic>;
 
-        final moveItems =
-            await CompanySessionManager.callKwWithCompany({
-                  'model': 'stock.move',
-                  'method': 'search_read',
-                  'args': [
-                    [
-                      ['id', 'in', mrpRecord['move_raw_ids']],
-                    ],
+      final moveItems =
+          await _call({
+                'model': 'stock.move',
+                'method': 'search_read',
+                'args': [
+                  [
+                    ['id', 'in', mrpRecord['move_raw_ids']],
                   ],
-                  'kwargs': {},
-                })
-                as List<dynamic>?;
+                ],
+                'kwargs': {},
+              })
+              as List<dynamic>?;
 
-        if (moveItems != null) {
-          return moveItems.map((item) => StockMove.fromJson(item)).toList();
-        }
+      if (moveItems != null) {
+        return moveItems.map((item) => StockMove.fromJson(item)).toList();
       }
-      return [];
-    } catch (e) {
-      return [];
     }
+    return [];
   }
 
   /// Loads BOM lines (components) for a specific Bill of Materials.
@@ -141,88 +143,83 @@ class MoFormService {
   ///
   /// Each row says whether the signed-in user is running it and since when,
   /// so timers can follow work orders started outside the app.
+  ///
+  /// Throws when they cannot be read; an empty list means the order has none.
   Future<List<MoWorkOrder>> loadWorkOrders(int moId) async {
     // Taken before the first request: a timer pressed on this device after this
     // moment is newer than what these rows will say.
     final requestedAt = DateTime.now();
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      userId = prefs.getInt('userId') ?? 0;
-      final mrp = await _call({
-        'model': 'mrp.production',
-        'method': 'search_read',
-        'args': [
-          [
-            ['id', '=', moId],
-          ],
+    final prefs = await SharedPreferences.getInstance();
+    userId = prefs.getInt('userId') ?? 0;
+    final mrp = await _call({
+      'model': 'mrp.production',
+      'method': 'search_read',
+      'args': [
+        [
+          ['id', '=', moId],
         ],
-        // Only the ids, as in [loadProductMoves].
-        'kwargs': {
-          'fields': ['workorder_ids'],
-        },
-      });
+      ],
+      // Only the ids, as in [loadProductMoves].
+      'kwargs': {
+        'fields': ['workorder_ids'],
+      },
+    });
 
-      if (mrp != null && mrp is List && mrp.isNotEmpty) {
-        final mrpRecord = mrp.first as Map<String, dynamic>;
+    if (mrp != null && mrp is List && mrp.isNotEmpty) {
+      final mrpRecord = mrp.first as Map<String, dynamic>;
 
-        final moveItems =
-            await _call({
-                  'model': 'mrp.workorder',
-                  'method': 'search_read',
-                  'args': [
-                    [
-                      ['id', 'in', mrpRecord['workorder_ids']],
-                    ],
-                  ],
-                  'kwargs': {},
-                })
-                as List<dynamic>?;
-
-        if (moveItems != null) {
-          final workOrders = moveItems
-              .map((item) => MoWorkOrder.fromJson(item))
-              .toList();
-          final since = await fetchRunningSince(_call, [
-            for (final workOrder in workOrders)
-              if (workOrder.isUserWorking) workOrder.id,
-          ]);
-          final stateHasBlocked = await _serverMajor() >= 19;
-          return [
-            for (final workOrder in workOrders)
-              workOrder.withServerState(
-                workingSince: since[workOrder.id],
-                requestedAt: requestedAt,
-                stateHasBlocked: stateHasBlocked,
-              ),
-          ];
-        }
-      }
-      return [];
-    } catch (e) {
-      return [];
-    }
-  }
-
-  /// Loads basic data of a single manufacturing order by ID.
-  Future<List<dynamic>> loadMo(int moId) async {
-    try {
-      final moItems =
-          await CompanySessionManager.callKwWithCompany({
-                'model': 'mrp.production',
+      final moveItems =
+          await _call({
+                'model': 'mrp.workorder',
                 'method': 'search_read',
                 'args': [
                   [
-                    ['id', '=', moId],
+                    ['id', 'in', mrpRecord['workorder_ids']],
                   ],
                 ],
-                'kwargs': {'fields': []},
+                'kwargs': {},
               })
               as List<dynamic>?;
 
-      return moItems ?? [];
-    } catch (e) {
-      return [];
+      if (moveItems != null) {
+        final workOrders = moveItems
+            .map((item) => MoWorkOrder.fromJson(item))
+            .toList();
+        final since = await fetchRunningSince(_call, [
+          for (final workOrder in workOrders)
+            if (workOrder.isUserWorking) workOrder.id,
+        ]);
+        final stateHasBlocked = await _serverMajor() >= 19;
+        return [
+          for (final workOrder in workOrders)
+            workOrder.withServerState(
+              workingSince: since[workOrder.id],
+              requestedAt: requestedAt,
+              stateHasBlocked: stateHasBlocked,
+            ),
+        ];
+      }
     }
+    return [];
+  }
+
+  /// Loads basic data of a single manufacturing order by ID. Throws when it
+  /// cannot be read.
+  Future<List<dynamic>> loadMo(int moId) async {
+    final moItems =
+        await _call({
+              'model': 'mrp.production',
+              'method': 'search_read',
+              'args': [
+                [
+                  ['id', '=', moId],
+                ],
+              ],
+              'kwargs': {'fields': []},
+            })
+            as List<dynamic>?;
+
+    return moItems ?? [];
   }
 
   /// A cheap fingerprint of what the form shows of order [moId]: when the
@@ -617,60 +614,58 @@ class MoFormService {
   /// Logic differs:
   /// - If MO is 'done' → only the produced product
   /// - Otherwise → all raw materials from stock moves
+  ///
+  /// Throws when they cannot be read.
   Future<List<Product>> loadProductScrap(
     moItem,
     List<StockMove> moveProducts,
   ) async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      userId = prefs.getInt('userId') ?? 0;
+    final prefs = await SharedPreferences.getInstance();
+    userId = prefs.getInt('userId') ?? 0;
 
-      List<dynamic> productItems;
-      List<dynamic> productIds = [];
+    List<dynamic> productItems;
+    List<dynamic> productIds = [];
 
-      // `tracking` decides whether the scrap dialog must ask for a lot/serial.
-      const scrapProductFields = ['id', 'name', 'tracking'];
+    // `tracking` decides whether the scrap dialog must ask for a lot/serial.
+    const scrapProductFields = ['id', 'name', 'tracking'];
 
-      if (moItem[0]['state'] == 'done') {
-        productItems =
-            await CompanySessionManager.callKwWithCompany({
-                  'model': 'product.product',
-                  'method': 'search_read',
-                  'args': [
-                    [
-                      ['id', '=', moItem[0]['product_id'][0]],
-                    ],
+    if (moItem[0]['state'] == 'done') {
+      productItems =
+          await _call({
+                'model': 'product.product',
+                'method': 'search_read',
+                'args': [
+                  [
+                    ['id', '=', moItem[0]['product_id'][0]],
                   ],
-                  'kwargs': {'fields': scrapProductFields},
-                })
-                as List<dynamic>? ??
-            [];
-      } else {
-        for (var stockMove in moveProducts) {
-          if (stockMove.productId != null && stockMove.productId!.isNotEmpty) {
-            productIds.add(stockMove.productId![0]);
-          }
+                ],
+                'kwargs': {'fields': scrapProductFields},
+              })
+              as List<dynamic>? ??
+          [];
+    } else {
+      for (var stockMove in moveProducts) {
+        if (stockMove.productId != null && stockMove.productId!.isNotEmpty) {
+          productIds.add(stockMove.productId![0]);
         }
-
-        productItems =
-            await CompanySessionManager.callKwWithCompany({
-                  'model': 'product.product',
-                  'method': 'search_read',
-                  'args': [
-                    [
-                      ['id', 'in', productIds],
-                    ],
-                  ],
-                  'kwargs': {'fields': scrapProductFields},
-                })
-                as List<dynamic>? ??
-            [];
       }
 
-      return productItems.map((item) => Product.fromJson(item)).toList();
-    } catch (e) {
-      return [];
+      productItems =
+          await _call({
+                'model': 'product.product',
+                'method': 'search_read',
+                'args': [
+                  [
+                    ['id', 'in', productIds],
+                  ],
+                ],
+                'kwargs': {'fields': scrapProductFields},
+              })
+              as List<dynamic>? ??
+          [];
     }
+
+    return productItems.map((item) => Product.fromJson(item)).toList();
   }
 
   /// Loads stock move lines for a specific stock move (detailed consumption tracking).
@@ -706,67 +701,63 @@ class MoFormService {
   ///
   /// On Odoo 20 these are `stock.move` records (`is_scrap`), handed back in the
   /// `stock.scrap` shape [ScrapPage] reads.
+  ///
+  /// Throws when they cannot be read; an empty list means the order has none.
   Future<List<dynamic>> loadStockScrap(int id) async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      userId = prefs.getInt('userId') ?? 0;
+    final prefs = await SharedPreferences.getInstance();
+    userId = prefs.getInt('userId') ?? 0;
 
-      if (await _scrapIsMove) {
-        return await ScrapMoveService(
-          _call,
-        ).search(ScrapMoveService.productionDomain(id));
-      }
-
-      final scrapItems =
-          await _call({
-                'model': 'stock.scrap',
-                'method': 'search_read',
-                'args': [
-                  [
-                    ['production_id', '=', id],
-                  ],
-                ],
-                'kwargs': {},
-              })
-              as List<dynamic>?;
-
-      if (scrapItems != null) {
-        return scrapItems;
-      }
-
-      return [];
-    } catch (e) {
-      return [];
+    if (await _scrapIsMove) {
+      return await ScrapMoveService(
+        _call,
+      ).search(ScrapMoveService.productionDomain(id));
     }
+
+    final scrapItems =
+        await _call({
+              'model': 'stock.scrap',
+              'method': 'search_read',
+              'args': [
+                [
+                  ['production_id', '=', id],
+                ],
+              ],
+              'kwargs': {},
+            })
+            as List<dynamic>?;
+
+    if (scrapItems != null) {
+      return scrapItems;
+    }
+
+    return [];
   }
 
   /// Loads all unbuild records linked to this manufacturing order.
+  ///
+  /// Throws when they cannot be read; an empty list means the order has none.
   Future<List<dynamic>> loadUnbuildOrders(int id) async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      userId = prefs.getInt('userId') ?? 0;
+    final prefs = await SharedPreferences.getInstance();
+    userId = prefs.getInt('userId') ?? 0;
 
-      final unbuildItems =
-          await _call({
-                'model': 'mrp.unbuild',
-                'method': 'search_read',
-                'args': [
-                  [
-                    ['mo_id', '=', id],
-                  ],
+    final unbuildItems =
+        await _call({
+              'model': 'mrp.unbuild',
+              'method': 'search_read',
+              'args': [
+                [
+                  ['mo_id', '=', id],
                 ],
-                'kwargs': {},
-              })
-              as List<dynamic>?;
+              ],
+              'kwargs': {},
+            })
+            as List<dynamic>?;
 
-      if (unbuildItems != null) {
-        return await _withUnbuildLot(unbuildItems);
-      }
-
-      return [];
-    } catch (e) {
-      return [];
+    if (unbuildItems != null) {
+      return await _withUnbuildLot(unbuildItems);
     }
+
+    return [];
   }
 
   /// Gives Odoo 20's unbuild records the `lot_id` pair [UnbuildPage] reads.
@@ -888,7 +879,9 @@ class MoFormService {
   ///
   /// Note: This method is likely incorrect — writing command [0,0,{...}] should usually be done via
   /// `create` on `stock.move` or proper onchange/compute logic on mrp.production.
-  Future<int?> addProductToLine(
+  ///
+  /// Throws when Odoo refuses, so the caller can show its reason.
+  Future<void> addProductToLine(
     int moId,
     int productId,
     String productName,
@@ -896,37 +889,31 @@ class MoFormService {
     double? quantity,
     int moProductId,
   ) async {
-    try {
-      final result = await CompanySessionManager.callKwWithCompany({
-        'model': 'mrp.production',
-        'method': 'write',
-        'args': [
-          moId,
-          {
-            'product_id': moProductId,
-            'move_raw_ids': [
-              [
-                0,
-                0,
-                {
-                  'product_id': productId,
-                  'product_uom_qty': toConsume,
-                  // Left out for a lot/serial-tracked component: its quantity
-                  // is the sum of its lot lines, and a typed one would create
-                  // a line without a lot.
-                  if (quantity != null) 'quantity': quantity,
-                },
-              ],
+    await _call({
+      'model': 'mrp.production',
+      'method': 'write',
+      'args': [
+        moId,
+        {
+          'product_id': moProductId,
+          'move_raw_ids': [
+            [
+              0,
+              0,
+              {
+                'product_id': productId,
+                'product_uom_qty': toConsume,
+                // Left out for a lot/serial-tracked component: its quantity
+                // is the sum of its lot lines, and a typed one would create
+                // a line without a lot.
+                if (quantity != null) 'quantity': quantity,
+              },
             ],
-          },
-        ],
-        'kwargs': {},
-      });
-
-      return result;
-    } catch (e) {
-      return null;
-    }
+          ],
+        },
+      ],
+      'kwargs': {},
+    });
   }
 
   /// Updates fields on an existing stock move (product, quantity, to-consume qty).
@@ -971,90 +958,62 @@ class MoFormService {
   }
 
   /// Updates the `picked` flag on a stock move (used during manual consumption).
-  Future<bool> updateConsume(int moveId, bool consume) async {
-    try {
-      final response = await CompanySessionManager.callKwWithCompany({
-        'model': 'stock.move',
-        'method': 'write',
-        'args': [
-          [moveId],
-          {'picked': consume},
-        ],
-        'kwargs': {},
-      });
-      return response != null;
-    } catch (e) {
-      return false;
-    }
+  ///
+  /// Throws when Odoo refuses, so the caller can show its reason.
+  Future<void> updateConsume(int moveId, bool consume) async {
+    await _call({
+      'model': 'stock.move',
+      'method': 'write',
+      'args': [
+        [moveId],
+        {'picked': consume},
+      ],
+      'kwargs': {},
+    });
   }
 
   /// Deletes a stock move (component line) from the manufacturing order.
-  Future<bool> deleteProductMove(int moveId) async {
-    try {
-      final response = await CompanySessionManager.callKwWithCompany({
-        'model': 'stock.move',
-        'method': 'unlink',
-        'args': [
-          [moveId],
-        ],
-        'kwargs': {},
-      });
-      return response != null;
-    } catch (e) {
-      return false;
-    }
+  ///
+  /// Throws when Odoo refuses, so the caller can show its reason.
+  Future<void> deleteProductMove(int moveId) async {
+    await _call({
+      'model': 'stock.move',
+      'method': 'unlink',
+      'args': [
+        [moveId],
+      ],
+      'kwargs': {},
+    });
   }
 
   /// Starts a work order (calls `button_start` on `mrp.workorder`).
-  Future<dynamic> startWorkOrder(int moId, int workOrderId) async {
-    try {
-      await CompanySessionManager.callKwWithCompany({
-        'model': 'mrp.workorder',
-        'method': 'button_start',
-        'args': [
-          [workOrderId],
-        ],
-        'kwargs': {},
-      });
+  ///
+  /// Throws when Odoo refuses, so the caller can show its reason and leave the
+  /// timer alone.
+  Future<void> startWorkOrder(int moId, int workOrderId) =>
+      _pressWorkOrderButton('button_start', workOrderId);
 
-      return true;
-    } catch (e) {
-      return false;
-    }
-  }
+  /// Finishes / marks a work order as done (`button_finish`). Throws like
+  /// [startWorkOrder].
+  Future<void> stopWorkOrder(int moId, int workOrderId) =>
+      _pressWorkOrderButton('button_finish', workOrderId);
 
-  /// Finishes / marks a work order as done (`button_finish`).
-  Future<dynamic> stopWorkOrder(int moId, int workOrderId) async {
-    try {
-      await CompanySessionManager.callKwWithCompany({
-        'model': 'mrp.workorder',
-        'method': 'button_finish',
-        'args': [
-          [workOrderId],
-        ],
-        'kwargs': {},
-      });
-      return true;
-    } catch (e) {
-      return false;
-    }
-  }
+  /// Sets a work order to pending / paused state (`button_pending`). Throws
+  /// like [startWorkOrder].
+  Future<void> pauseWorkOrder(int moId, int workOrderId) =>
+      _pressWorkOrderButton('button_pending', workOrderId);
 
-  /// Sets a work order to pending / paused state (`button_pending`).
-  Future<dynamic> pauseWorkOrder(int moId, int workOrderId) async {
-    try {
-      await CompanySessionManager.callKwWithCompany({
-        'model': 'mrp.workorder',
-        'method': 'button_pending',
-        'args': [
-          [workOrderId],
-        ],
-        'kwargs': {},
-      });
-      return true;
-    } catch (e) {
-      return false;
-    }
+  /// Calls [method] on one work order. The answer is not looked at: these
+  /// buttons return `None` from Odoo 18, and a refusal is an exception.
+  Future<void> _pressWorkOrderButton(String method, int workOrderId) async {
+    await _call({
+      'model': 'mrp.workorder',
+      'method': method,
+      'args': [
+        [workOrderId],
+      ],
+      'kwargs': {},
+    });
   }
 
   /// Blocks production at a work center (creates productivity loss record + calls `button_block`).
@@ -1065,6 +1024,8 @@ class MoFormService {
   /// just created, the work center never ends up blocked and the later
   /// `button_unblock` fails with *It has already been unblocked*. The four
   /// versions' `button_block`, `end_all` and `unblock` are identical.
+  ///
+  /// Throws when Odoo refuses.
   Future<bool> blockWorkOrder(
     int moId,
     int workOrderId,
@@ -1072,82 +1033,75 @@ class MoFormService {
     selectedReason,
     String description,
   ) async {
-    try {
-      final response = await _call({
-        'model': 'mrp.workcenter.productivity',
-        'method': 'create',
-        'args': [
-          {
-            'loss_id': selectedReason,
-            'description': description,
-            'workcenter_id': workCenterId,
-          },
-        ],
-        'kwargs': {},
-      });
+    final response = await _call({
+      'model': 'mrp.workcenter.productivity',
+      'method': 'create',
+      'args': [
+        {
+          'loss_id': selectedReason,
+          'description': description,
+          'workcenter_id': workCenterId,
+        },
+      ],
+      'kwargs': {},
+    });
 
-      await _call({
-        'model': 'mrp.workcenter.productivity',
-        'method': 'button_block',
-        'args': [
-          [response],
-        ],
-        'kwargs': {},
-      });
+    await _call({
+      'model': 'mrp.workcenter.productivity',
+      'method': 'button_block',
+      'args': [
+        [response],
+      ],
+      'kwargs': {},
+    });
 
-      return true;
-    } catch (e) {
-      return false;
-    }
+    return true;
   }
 
-  /// Unblocks a work order (`button_unblock` on `mrp.workorder`).
+  /// Unblocks a work order (`button_unblock` on `mrp.workorder`). Throws when
+  /// Odoo refuses.
   Future<dynamic> unblockWorkOrder(
     int moId,
     int workOrderId,
     int workCenterId,
   ) async {
-    try {
-      // A work order queued behind others (state 'blocked', Odoo 19+) has
-      // nothing to unblock on its work center: Odoo would answer "It has
-      // already been unblocked". Clear its queue instead and Odoo recomputes
-      // it to Ready. A stopped work center is unblocked as before.
-      final rows = await CompanySessionManager.callKwWithCompany({
-        'model': 'mrp.workorder',
-        'method': 'read',
-        'args': [
-          [workOrderId],
-        ],
-        'kwargs': {
-          'fields': ['state', 'working_state'],
-        },
-      });
-      final row = rows is List && rows.isNotEmpty ? rows.first : null;
-      final queued =
-          row is Map &&
-          row['working_state'] != 'blocked' &&
-          row['state'] == 'blocked';
-      final response = await CompanySessionManager.callKwWithCompany({
-        'model': 'mrp.workorder',
-        'method': queued ? 'write' : 'button_unblock',
-        'args': queued
-            ? [
-                [workOrderId],
-                {
-                  'blocked_by_workorder_ids': [
-                    [5, 0, 0],
-                  ],
-                },
-              ]
-            : [
-                [workOrderId],
-              ],
-        'kwargs': {},
-      });
-      return response != null;
-    } catch (e) {
-      return false;
-    }
+    // A work order queued behind others (state 'blocked', Odoo 19+) has
+    // nothing to unblock on its work center: Odoo would answer "It has
+    // already been unblocked". Clear its queue instead and Odoo recomputes
+    // it to Ready. A stopped work center is unblocked as before.
+    final rows = await _call({
+      'model': 'mrp.workorder',
+      'method': 'read',
+      'args': [
+        [workOrderId],
+      ],
+      'kwargs': {
+        'fields': ['state', 'working_state'],
+      },
+    });
+    final row = rows is List && rows.isNotEmpty ? rows.first : null;
+    final queued =
+        row is Map &&
+        row['working_state'] != 'blocked' &&
+        row['state'] == 'blocked';
+    final response = await _call({
+      'model': 'mrp.workorder',
+      'method': queued ? 'write' : 'button_unblock',
+      'args': queued
+          ? [
+              [workOrderId],
+              {
+                'blocked_by_workorder_ids': [
+                  [5, 0, 0],
+                ],
+              },
+            ]
+          : [
+              [workOrderId],
+            ],
+      'kwargs': {},
+    });
+    return response != null;
   }
 
   /// Loads header information from a BOM (currently variant/product info).
@@ -1228,40 +1182,33 @@ class MoFormService {
     }
   }
 
-  /// Cancels the manufacturing order (`action_cancel`).
+  /// Cancels the manufacturing order (`action_cancel`). Throws when Odoo refuses.
   Future<dynamic> cancelMo(int moId) async {
-    try {
-      final response = await CompanySessionManager.callKwWithCompany({
-        'model': 'mrp.production',
-        'method': 'action_cancel',
-        'args': [
-          [moId],
-        ],
-        'kwargs': {},
-      });
+    final response = await _call({
+      'model': 'mrp.production',
+      'method': 'action_cancel',
+      'args': [
+        [moId],
+      ],
+      'kwargs': {},
+    });
 
-      return response != null;
-    } catch (e) {
-      return false;
-    }
+    return response != null;
   }
 
   /// Confirms the manufacturing order (`action_confirm` — usually generates work orders).
+  /// Throws when Odoo refuses.
   Future<dynamic> confirmMo(int moId) async {
-    try {
-      final response = await CompanySessionManager.callKwWithCompany({
-        'model': 'mrp.production',
-        'method': 'action_confirm',
-        'args': [
-          [moId],
-        ],
-        'kwargs': {},
-      });
+    final response = await _call({
+      'model': 'mrp.production',
+      'method': 'action_confirm',
+      'args': [
+        [moId],
+      ],
+      'kwargs': {},
+    });
 
-      return response != null;
-    } catch (e) {
-      return false;
-    }
+    return response != null;
   }
 
   /// Schedules the work orders on their work centers' calendars
@@ -1293,44 +1240,37 @@ class MoFormService {
     });
   }
 
-  /// Updates header fields of the manufacturing order.
+  /// Updates header fields of the manufacturing order. Throws when Odoo refuses.
   Future<dynamic> updateManufacturingDetails(
     Map<String, dynamic> updatedDetails,
     int id,
   ) async {
-    try {
-      final response = await CompanySessionManager.callKwWithCompany({
-        'model': 'mrp.production',
-        'method': 'write',
-        'args': [
-          [id],
-          updatedDetails,
-        ],
-        'kwargs': {},
-      });
+    final response = await _call({
+      'model': 'mrp.production',
+      'method': 'write',
+      'args': [
+        [id],
+        updatedDetails,
+      ],
+      'kwargs': {},
+    });
 
-      return response != null;
-    } catch (e) {
-      return false;
-    }
+    return response != null;
   }
 
-  /// Creates a new work order (used when adding manual operations).
+  /// Creates a new work order (used when adding manual operations). Throws when
+  /// Odoo refuses.
   Future<dynamic> updateWorkOrderDetails(
     Map<String, dynamic> updatedDetails,
   ) async {
-    try {
-      final response = await CompanySessionManager.callKwWithCompany({
-        'model': 'mrp.workorder',
-        'method': 'create',
-        'args': [updatedDetails],
-        'kwargs': {},
-      });
+    final response = await _call({
+      'model': 'mrp.workorder',
+      'method': 'create',
+      'args': [updatedDetails],
+      'kwargs': {},
+    });
 
-      return response != null;
-    } catch (e) {
-      return false;
-    }
+    return response != null;
   }
 
   /// *Unbuild*, as the order's own Unbuild button does it: an `mrp.unbuild`
