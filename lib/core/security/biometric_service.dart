@@ -25,7 +25,8 @@ enum BiometricEnableResult {
   error,
 }
 
-/// The App Lock: a device-credential gate shown when the app opens.
+/// The App Lock: a device-credential gate shown when the app opens, and when
+/// the user comes back to it (`AppLock`).
 ///
 /// On iOS, Face ID is offered only because `ios/Runner/Info.plist` carries
 /// `NSFaceIDUsageDescription`. Without that key iOS never asks for Face ID
@@ -48,6 +49,28 @@ class BiometricService {
   static const String prefsKey = 'biometricEnabled';
 
   final LocalAuthentication _auth;
+
+  static int _prompts = 0;
+  static Future<AuthenticationResult>? _unlocking;
+
+  /// Whether a prompt is on screen. The device password one can send the app to
+  /// the background, which is not the user leaving it.
+  static bool get isPrompting => _prompts > 0;
+
+  Future<bool> _prompt(String reason) async {
+    _prompts++;
+    try {
+      return await _auth.authenticate(
+        localizedReason: reason,
+        options: const AuthenticationOptions(
+          biometricOnly: false,
+          stickyAuth: true,
+        ),
+      );
+    } finally {
+      _prompts--;
+    }
+  }
 
   /// Whether the user has switched the App Lock on.
   Future<bool> isEnabled() async {
@@ -117,13 +140,7 @@ class BiometricService {
       if (!await isSupported()) return BiometricEnableResult.unsupported;
       if (await isWeakOnly()) return BiometricEnableResult.weakOnly;
 
-      final authenticated = await _auth.authenticate(
-        localizedReason: 'Authenticate to turn on App Lock',
-        options: const AuthenticationOptions(
-          biometricOnly: false,
-          stickyAuth: true,
-        ),
-      );
+      final authenticated = await _prompt('Authenticate to turn on App Lock');
       if (!authenticated) return BiometricEnableResult.failed;
 
       final prefs = await SharedPreferences.getInstance();
@@ -149,17 +166,25 @@ class BiometricService {
   /// ask for, so every unlock would fail and the user could never get in.
   /// The lock is switched off instead (Settings shows it off), as if the user
   /// had turned it off with the phone's.
-  Future<AuthenticationResult> unlock() async {
+  ///
+  /// Asking again while the prompt is open waits for that prompt: the platform
+  /// refuses a second one.
+  Future<AuthenticationResult> unlock() {
+    final open = _unlocking;
+    if (open != null) return open;
+
+    late final Future<AuthenticationResult> attempt;
+    attempt = _unlock().whenComplete(() {
+      if (identical(_unlocking, attempt)) _unlocking = null;
+    });
+    return _unlocking = attempt;
+  }
+
+  Future<AuthenticationResult> _unlock() async {
     try {
       if (!await _auth.isDeviceSupported()) return _noDeviceLock();
 
-      final ok = await _auth.authenticate(
-        localizedReason: 'Authenticate to unlock the app',
-        options: const AuthenticationOptions(
-          biometricOnly: false,
-          stickyAuth: true,
-        ),
-      );
+      final ok = await _prompt('Authenticate to unlock the app');
       return ok ? AuthenticationResult.success : AuthenticationResult.failure;
     } on PlatformException catch (e) {
       // Some phones only say there is no screen lock once the prompt is asked

@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter_background_service/flutter_background_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../LoginPage/models/session_model.dart';
@@ -218,7 +217,6 @@ class AccountSwitcher {
   /// session cache is rebuilt from prefs *after*, so the next RPC uses the new
   /// credentials instead of the still cached client.
   static Future<void> _activate(Map<String, dynamic> account) async {
-    await _stopBackgroundSync();
     await UserScopedCache.clear();
     await CompanySessionManager.clearSessionCache();
 
@@ -263,20 +261,6 @@ class AccountSwitcher {
 
     ConnectivityService.instance.setCurrentServerUrl(url);
     await CompanySessionManager.forceRefreshFromPrefs();
-  }
-
-  /// Stops the background sync isolate.
-  ///
-  /// It refreshes the Hive master data using whatever session is stored, so a
-  /// run still in flight would repopulate the boxes with the outgoing account's
-  /// products and work centers moments after they were cleared. The dashboard
-  /// restarts it on mount, by which point the new session is in place.
-  static Future<void> _stopBackgroundSync() async {
-    final service = FlutterBackgroundService();
-    if (await service.isRunning()) {
-      service.invoke('stopService');
-      await Future.delayed(const Duration(milliseconds: 600));
-    }
   }
 
   /// Reads the currently active account back out of prefs, so a failed switch

@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../../core/colors/app_colors.dart';
+import '../../core/security/app_lock.dart';
 import '../utils/odoo_error.dart';
 import '../widgets/mobo/mobo_theme.dart';
 import 'quality_check.dart';
@@ -211,10 +212,9 @@ class _QualityChecksSheetState extends State<QualityChecksSheet> {
     final picker = widget.imagePicker ?? ImagePicker();
     final XFile? image;
     try {
-      image = await picker.pickImage(
-        source: source,
-        maxWidth: 1600,
-        imageQuality: 80,
+      image = await AppLock.errand(
+        () =>
+            picker.pickImage(source: source, maxWidth: 1600, imageQuality: 80),
       );
     } catch (e) {
       if (mounted) {

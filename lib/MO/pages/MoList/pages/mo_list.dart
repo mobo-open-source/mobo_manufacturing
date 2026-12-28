@@ -24,7 +24,6 @@ import '../../../services/mo_display.dart';
 import '../../../../shared/navigation/app_page_route.dart';
 import '../../../services/mo_filters.dart';
 import '../../../widgets/shimmer_loading.dart';
-import '../../MoForm/models/user_model.dart';
 import '../../MoForm/pages/mo_form_view_page.dart';
 import '../bloc/mo_graph_event.dart';
 import '../bloc/mo_list_bloc.dart';
@@ -86,10 +85,8 @@ class MOListViewState extends State<MOListView> {
   Map<int, num> monthQty = {};
   String _selectedFilter = 'qty_produced';
   String errorMessage = '';
-  List<dynamic> activityTypes = [];
   int? selectedActivityType;
   String? selectedActivityTypeName;
-  List<UserModel> users = [];
   int? selectedUser;
   String? selectedUserName;
   DateTime? selectedDueDate;
@@ -136,12 +133,11 @@ class MOListViewState extends State<MOListView> {
     super.initState();
     storageService = StorageService();
     moService = MoListService();
-    // Background loads for the calendar, the graph and the activity pickers.
-    // Nobody awaits them, so a failure — a server that answers with a web page
-    // instead of data, a dropped connection — would be an unhandled exception;
-    // the list has its own loading and error states, and these simply stay empty.
+    // Background load for the calendar. Nobody awaits it, so a failure — a
+    // server that answers with a web page instead of data, a dropped connection
+    // — would be an unhandled exception; the list has its own loading and error
+    // states, and this simply stays empty.
     loadCalendarMo().catchError((Object _) {});
-    loadActivityData().catchError((Object _) {});
 
     /// The bloc is shared app-wide and is reset when the account changes, so it
     /// can be sitting in its initial state when this page opens. Loading here
@@ -165,23 +161,6 @@ class MOListViewState extends State<MOListView> {
     summaryController.dispose();
     noteController.dispose();
     super.dispose();
-  }
-
-  /// Loads activity types and users for filter bottom sheet
-  Future<void> loadActivityData() async {
-    await moService.initializeClient();
-    final result = await moService.loadActivityType();
-    final userResult = await moService.loadUsers();
-
-    /// The dashboard swaps the body for whichever tab is selected, so this page
-    /// is disposed the moment the user moves to Work Orders or Scrap — while
-    /// these requests are still in flight.
-    if (!mounted) return;
-
-    setState(() {
-      activityTypes = result;
-      users = userResult;
-    });
   }
 
   /// Refreshes calendar appointments based on current filters/search

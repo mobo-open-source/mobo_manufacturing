@@ -166,7 +166,10 @@ void main() {
   test('the app registers both, once, at the top', () {
     final main = File('lib/main.dart').readAsStringSync();
 
-    expect('builder: unfocusOnOutsideTap'.allMatches(main), hasLength(1));
+    expect(
+      'unfocusOnOutsideTap(context, child)'.allMatches(main),
+      hasLength(1),
+    );
     expect('UnfocusNavigatorObserver()'.allMatches(main), hasLength(1));
     // No second, hand-written copy of the handler.
     expect('primaryFocus?.unfocus()'.allMatches(main), isEmpty);

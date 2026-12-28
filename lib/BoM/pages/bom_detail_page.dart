@@ -6,6 +6,7 @@ import 'package:hugeicons/hugeicons.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/providers/motion_provider.dart';
+import '../../core/security/app_lock.dart';
 import '../../shared/utils/odoo_error.dart';
 import '../../shared/widgets/confirmation_dialog_widget.dart';
 import '../../shared/widgets/connectivity_banner.dart';
@@ -37,12 +38,14 @@ typedef BomPdfSaver =
 Future<String?> saveBomPdf({
   required String fileName,
   required Uint8List bytes,
-}) => FilePicker.platform.saveFile(
-  dialogTitle: 'Save PDF',
-  fileName: fileName,
-  bytes: bytes,
-  type: FileType.custom,
-  allowedExtensions: const ['pdf'],
+}) => AppLock.errand(
+  () => FilePicker.platform.saveFile(
+    dialogTitle: 'Save PDF',
+    fileName: fileName,
+    bytes: bytes,
+    type: FileType.custom,
+    allowedExtensions: const ['pdf'],
+  ),
 );
 
 /// One bill of materials, read-only: its header, components, operations,

@@ -409,52 +409,174 @@ class MoFormService {
     };
   }
 
-  /// Loads all available products (limited fields: id, name, list_price).
-  Future<List<Product>> loadProducts() async {
-    try {
-      final result = await CompanySessionManager.callKwWithCompany({
-        'model': 'product.product',
-        'method': 'search_read',
-        'args': [[]],
-        'kwargs': {
-          // `tracking` tells the component lines which products are consumed by
-          // lot/serial (their quantity is never typed in).
-          // `display_name` is the label Odoo shows: reference and variant.
-          'fields': ['id', 'name', 'display_name', 'list_price', 'tracking'],
-        },
-      });
+  /// How many rows a picker's list is filled with. A database with more is
+  /// searched on the server as the user types (see `PickerSearches`), rather
+  /// than copied to the phone.
+  static const int pickerLimit = 1000;
 
-      if (result is List) {
-        return result.map((item) => Product.fromJson(item)).toList();
-      } else {
-        return [];
+  /// How many matches such a search shows.
+  static const int _searchLimit = 50;
+
+  static const List<String> _productFields = [
+    // `display_name` is the label Odoo shows: reference and variant.
+    'id', 'name', 'display_name',
+    // Tells the component lines which products are consumed by lot/serial
+    // (their quantity is never typed in).
+    'tracking',
+  ];
+
+  /// How long [loadProducts] answers from memory.
+  static const Duration _productsKeptFor = Duration(minutes: 10);
+  static ({String owner, DateTime at, List<Product> products})? _keptProducts;
+
+  /// Whose products are in memory: they differ per account and per company.
+  static Future<String> _productsOwner() async {
+    final session = await CompanySessionManager.getCurrentSession();
+    final prefs = await SharedPreferences.getInstance();
+    return [
+      prefs.getString('url'),
+      prefs.getString('database'),
+      session?.userId,
+      session?.companyId,
+      session?.allowedCompanyIds,
+    ].join('|');
+  }
+
+  /// Forgets the products in memory, so the next [loadProducts] asks Odoo.
+  static void clearCache() => _keptProducts = null;
+
+  /// Loads the products for the pickers, up to [pickerLimit].
+  ///
+  /// Every order that is opened asks for them, so the answer is kept for ten
+  /// minutes; [refresh] asks Odoo regardless.
+  Future<List<Product>> loadProducts({bool refresh = false}) async {
+    try {
+      final owner = await _productsOwner();
+      final kept = _keptProducts;
+      if (!refresh &&
+          kept != null &&
+          kept.owner == owner &&
+          DateTime.now().difference(kept.at) < _productsKeptFor) {
+        return List.of(kept.products);
       }
+
+      final rows = await _pickerRows('product.product', _productFields);
+      final products = rows.map(Product.fromJson).toList();
+      // An account switched to meanwhile must not find these.
+      if (products.isNotEmpty && owner == await _productsOwner()) {
+        _keptProducts = (owner: owner, at: DateTime.now(), products: products);
+      }
+      return List.of(products);
     } catch (e) {
       return [];
     }
   }
 
-  /// Loads all Bills of Materials (no domain filter — full list).
+  /// Loads the bills of materials for the pickers, up to [pickerLimit].
   Future<List<Bom>> loadBom() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      userId = prefs.getInt('userId') ?? 0;
-      final bomDetails =
-          await CompanySessionManager.callKwWithCompany({
-                'model': 'mrp.bom',
-                'method': 'search_read',
-                'args': [[]],
-                'kwargs': {},
-              })
-              as List<dynamic>?;
-
-      if (bomDetails != null) {
-        return bomDetails.map((item) => Bom.fromJson(item)).toList();
-      }
-      return [];
+      final rows = await _pickerRows('mrp.bom', _bomFields);
+      return rows.map(Bom.fromJson).toList();
     } catch (e) {
       return [];
     }
+  }
+
+  static const List<String> _bomFields = [
+    'id',
+    'display_name',
+    'product_tmpl_id',
+  ];
+
+  /// The first [limit] rows of [model] in Odoo's own order; all without one.
+  Future<List<Map<String, dynamic>>> _pickerRows(
+    String model,
+    List<String> fields, {
+    int? limit = pickerLimit,
+  }) async => _rows(
+    await _call({
+      'model': model,
+      'method': 'search_read',
+      'args': [<dynamic>[]],
+      'kwargs': {'fields': fields, 'limit': ?limit},
+    }),
+  );
+
+  static List<Map<String, dynamic>> _rows(dynamic result) => [
+    if (result is List)
+      for (final row in result)
+        if (row is Map) Map<String, dynamic>.from(row),
+  ];
+
+  /// The products matching [query] as Odoo's own product field finds them: by
+  /// name, internal reference or barcode.
+  Future<List<Product>> searchProducts(String query) async => [
+    for (final row in await _nameSearch(
+      'product.product',
+      query,
+      _productFields,
+    ))
+      Product.fromJson(row),
+  ];
+
+  /// The bills of materials matching [query].
+  Future<List<Bom>> searchBoms(String query) async => [
+    for (final row in await _nameSearch('mrp.bom', query, _bomFields))
+      Bom.fromJson(row),
+  ];
+
+  /// The users matching [query].
+  Future<List<UserModel>> searchUsers(String query) async => [
+    for (final row in await _nameSearch('res.users', query, _userFields))
+      UserModel.fromJson(row),
+  ];
+
+  /// `name_search`, then [fields] of what it found, in its order.
+  ///
+  /// The arguments are positional because Odoo 20 renamed `args` to `domain`.
+  Future<List<Map<String, dynamic>>> _nameSearch(
+    String model,
+    String query,
+    List<String> fields,
+  ) async {
+    final found = await _call({
+      'model': model,
+      'method': 'name_search',
+      'args': [query, <dynamic>[], 'ilike', _searchLimit],
+      'kwargs': <String, dynamic>{},
+    });
+    final ids = [
+      if (found is List)
+        for (final pair in found)
+          if (pair is List && pair.isNotEmpty && pair.first is int)
+            pair.first as int,
+    ];
+    if (ids.isEmpty) return [];
+    return _rows(
+      await _call({
+        'model': model,
+        'method': 'read',
+        'args': [ids, fields],
+        'kwargs': <String, dynamic>{},
+      }),
+    );
+  }
+
+  /// Whether [productId] is consumed by lot/serial, for a product the loaded
+  /// list does not have.
+  Future<bool> isProductTracked(int productId) async {
+    final rows = _rows(
+      await _call({
+        'model': 'product.product',
+        'method': 'read',
+        'args': [
+          [productId],
+          ['tracking'],
+        ],
+        'kwargs': <String, dynamic>{},
+      }),
+    );
+    return rows.isNotEmpty && Product.fromJson(rows.first).isTracked;
   }
 
   /// Gets the product template ID from a product variant ID.
@@ -535,75 +657,45 @@ class MoFormService {
   /// Loads all BOMs for a given product template ID.
   Future<List<Bom>> loadBomId(id) async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      userId = prefs.getInt('userId') ?? 0;
-      final bomDetails =
-          await CompanySessionManager.callKwWithCompany({
-                'model': 'mrp.bom',
-                'method': 'search_read',
-                'args': [
-                  [
-                    ['product_tmpl_id', '=', id],
-                  ],
-                ],
-                'kwargs': {},
-              })
-              as List<dynamic>?;
-
-      if (bomDetails != null) {
-        return bomDetails.map((item) => Bom.fromJson(item)).toList();
-      }
-      return [];
+      final rows = _rows(
+        await _call({
+          'model': 'mrp.bom',
+          'method': 'search_read',
+          'args': [
+            [
+              ['product_tmpl_id', '=', id],
+            ],
+          ],
+          'kwargs': {'fields': _bomFields},
+        }),
+      );
+      return rows.map(Bom.fromJson).toList();
     } catch (e) {
       return [];
     }
   }
 
-  /// Loads all users (limited fields: id, name, login, email).
+  static const List<String> _userFields = ['id', 'name'];
+
+  /// Loads the users for the pickers, up to [pickerLimit].
   Future<List<UserModel>> loadUsers() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      userId = prefs.getInt('userId') ?? 0;
-
-      final userDetails = await CompanySessionManager.callKwWithCompany({
-        'model': 'res.users',
-        'method': 'search_read',
-        'args': [[]],
-        'kwargs': {
-          'fields': ['id', 'name', 'login', 'email'],
-        },
-      });
-
-      if (userDetails is List) {
-        return userDetails.map((item) => UserModel.fromJson(item)).toList();
-      } else {
-        return [];
-      }
+      final rows = await _pickerRows('res.users', _userFields);
+      return rows.map(UserModel.fromJson).toList();
     } catch (e) {
       return [];
     }
   }
 
-  /// Loads all work centers.
+  /// Loads the work centers. All of them: a factory has few, and their picker
+  /// has no server search.
   Future<List<WorkCenter>> loadWorkCenters() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      userId = prefs.getInt('userId') ?? 0;
-      final workCenterDetails =
-          await CompanySessionManager.callKwWithCompany({
-                'model': 'mrp.workcenter',
-                'method': 'search_read',
-                'args': [[]],
-                'kwargs': {},
-              })
-              as List<dynamic>?;
-
-      if (workCenterDetails != null) {
-        return workCenterDetails
-            .map((item) => WorkCenter.fromJson(item))
-            .toList();
-      }
-      return [];
+      final rows = await _pickerRows('mrp.workcenter', const [
+        'id',
+        'name',
+      ], limit: null);
+      return rows.map(WorkCenter.fromJson).toList();
     } catch (e) {
       return [];
     }
@@ -1287,8 +1379,10 @@ class MoFormService {
   /// inventory — it answers with the *Insufficient Quantity To Unbuild* wizard
   /// instead, which is handed back as [UnbuildNeedsConfirmation] for the user
   /// to answer ([confirmUnbuild] / [discardUnbuild]); the draft unbuild stays
-  /// until then. Anything Odoo refuses comes back with its own message.
+  /// until then. Anything Odoo refuses comes back with its own message, and the
+  /// draft is removed again so that trying once more does not add another.
   Future<UnbuildOutcome> unbuildMo(dynamic moItem, {double? quantity}) async {
+    int? unbuildId;
     try {
       final mo = moItem[0] as Map;
       final lotIds = _producedLotIds(mo);
@@ -1323,12 +1417,13 @@ class MoFormService {
         'kwargs': {},
       });
 
-      final unbuildId = create is List && create.isNotEmpty
+      final created = create is List && create.isNotEmpty
           ? create.first
           : create;
-      if (unbuildId is! int) {
+      if (created is! int) {
         return const UnbuildFailed('Could not create the unbuild order.');
       }
+      unbuildId = created;
 
       final response = await _call({
         'model': 'mrp.unbuild',
@@ -1349,10 +1444,14 @@ class MoFormService {
       return const UnbuildDone();
     } catch (e) {
       return UnbuildFailed(
-        odooErrorMessage(
-          e,
-          fallback:
-              'Could not unbuild the manufacturing order. Please try again.',
+        await _withoutDraft(
+          odooErrorMessage(
+            e,
+            fallback:
+                'Could not unbuild the manufacturing order. Please try again.',
+          ),
+          unbuildId,
+          discardUnbuild,
         ),
       );
     }
@@ -1382,16 +1481,33 @@ class MoFormService {
       });
       return const UnbuildDone();
     } catch (e) {
-      // Left as a draft it would sit in the unbuild list as if pending.
-      await discardUnbuild(unbuildId);
       return UnbuildFailed(
-        odooErrorMessage(
-          e,
-          fallback:
-              'Could not unbuild the manufacturing order. Please try again.',
+        await _withoutDraft(
+          odooErrorMessage(
+            e,
+            fallback:
+                'Could not unbuild the manufacturing order. Please try again.',
+          ),
+          unbuildId,
+          discardUnbuild,
         ),
       );
     }
+  }
+
+  /// Removes the draft [id] of an unbuild or scrap Odoo did not accept — left
+  /// there it would look like one still to be done — and returns [message].
+  ///
+  /// When it cannot be removed the message says to look: the connection may
+  /// have dropped, or Odoo may have finished it without the answer arriving.
+  Future<String> _withoutDraft(
+    String message,
+    int? id,
+    Future<bool> Function(int id) discard,
+  ) async {
+    if (id == null || await discard(id)) return message;
+    return '$message It may already be in Odoo, so check there before trying '
+        'again.';
   }
 
   /// *Discard* on that wizard: the draft unbuild created for it goes again.
@@ -1436,9 +1552,13 @@ class MoFormService {
   /// • an `ir.actions.act_window` for `stock.warn.insufficient.qty.scrap` →
   ///   the record was created but there is not enough stock, so the user has
   ///   to confirm (see [confirmInsufficientScrap])
-  /// • a raised `UserError` → surfaced with Odoo's own message
+  /// • a raised `UserError` → surfaced with Odoo's own message, and the draft
+  ///   removed so that trying again does not add another
   Future<ScrapResult> scrapMo(Map<String, dynamic> moDetails) async {
     int? scrapId;
+    Future<ScrapResult> failed(String message) async => ScrapResult.failure(
+      await _withoutDraft(message, scrapId, discardScrap),
+    );
     try {
       // Odoo 20: a scrap is a `stock.move` (`is_scrap`), validated with
       // `action_scrap` — see ScrapMoveService.
@@ -1450,7 +1570,11 @@ class MoFormService {
             'Could not create the scrap record.',
           );
         }
-        return moves.validate(moveId);
+        scrapId = moveId;
+        final result = await moves.validate(moveId);
+        return result.success || result.warning != null
+            ? result
+            : failed(result.error ?? 'Failed to scrap the product.');
       }
 
       final create = await _call({
@@ -1482,18 +1606,31 @@ class MoFormService {
       );
       if (warning != null) return ScrapResult.insufficientQty(warning);
 
-      return const ScrapResult.failure('Failed to scrap the product.');
+      return failed('Failed to scrap the product.');
     } catch (e) {
-      return ScrapResult.failure(
+      return failed(
         odooErrorMessage(e, fallback: 'Failed to scrap the product.'),
       );
     }
   }
 
-  /// Confirms a scrap despite insufficient stock, through the Odoo wizard.
+  /// Confirms a scrap despite insufficient stock, through the Odoo wizard. If
+  /// that fails, the draft behind the question is removed.
   Future<ScrapResult> confirmInsufficientScrap(
     InsufficientScrapWarning warning,
   ) async {
+    final result = await _confirmScrap(warning);
+    if (result.success) return result;
+    return ScrapResult.failure(
+      await _withoutDraft(
+        result.error ?? 'Could not confirm the scrap.',
+        warning.scrapId,
+        discardScrap,
+      ),
+    );
+  }
+
+  Future<ScrapResult> _confirmScrap(InsufficientScrapWarning warning) async {
     if (await _scrapIsMove) return ScrapMoveService(_call).confirm(warning);
 
     try {

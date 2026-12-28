@@ -8,6 +8,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/colors/app_colors.dart';
+import '../../core/security/app_lock.dart';
 import '../../shared/utils/image_utils.dart';
 import '../../shared/utils/odoo_error.dart';
 import '../../shared/utils/timezone_mismatch.dart';
@@ -303,10 +304,12 @@ class _ProfileFormViewState extends State<_ProfileFormView> {
 
   Future<void> _pickImage(ImageSource source) async {
     try {
-      final file = await ImagePicker().pickImage(
-        source: source,
-        imageQuality: 80,
-        maxWidth: 600,
+      final file = await AppLock.errand(
+        () => ImagePicker().pickImage(
+          source: source,
+          imageQuality: 80,
+          maxWidth: 600,
+        ),
       );
       if (file == null) return;
       final bytes = await file.readAsBytes();

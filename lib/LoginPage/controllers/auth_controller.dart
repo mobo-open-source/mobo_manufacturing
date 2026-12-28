@@ -2,14 +2,11 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_background_service/flutter_background_service.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:hive_ce/hive.dart';
 import 'package:hugeicons/hugeicons.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../Dashboard/pages/dashboard_mo.dart';
-import '../../MO/pages/MoList/service/hive/models.dart';
 import '../../core/company/session/company_session_manager.dart';
 import '../../core/providers/motion_provider.dart';
 import '../../core/security/secure_storage_service.dart';
@@ -26,6 +23,7 @@ import '../services/storage_service.dart';
 import '../../shared/widgets/access_denied_dialog.dart';
 import '../../shared/widgets/dialog_heading.dart';
 import '../../shared/widgets/snackbar.dart';
+import '../../core/session/user_scoped_cache.dart';
 
 /// Controls authentication flow and navigation decisions.
 ///
@@ -131,7 +129,6 @@ class AuthController {
   /// forgets every account.
   Future<void> _forceLogoutDueToDatabaseExpired(BuildContext context) async {
     final motionProvider = Provider.of<MotionProvider>(context, listen: false);
-    await _stopBackgroundService();
     await AccountSwitcher.signOut(keepOtherAccounts: true);
 
     if (!context.mounted) return;
@@ -212,25 +209,7 @@ class AuthController {
     await _storageService.clearAccounts();
     await CompanySessionManager.clearSessionCache();
     await SecureStorageService().deleteAllPasswords();
-    await _stopBackgroundService();
-
-    final productBox = Hive.isBoxOpen('products')
-        ? Hive.box<HiveProduct>('products')
-        : await Hive.openBox<HiveProduct>('products');
-    final bomBox = Hive.isBoxOpen('bom')
-        ? Hive.box<HiveBom>('bom')
-        : await Hive.openBox<HiveBom>('bom');
-    final userBox = Hive.isBoxOpen('users')
-        ? Hive.box<HiveUserModel>('users')
-        : await Hive.openBox<HiveUserModel>('users');
-    final workCenterBox = Hive.isBoxOpen('workCenters')
-        ? Hive.box<HiveWorkCenter>('workCenters')
-        : await Hive.openBox<HiveWorkCenter>('workCenters');
-
-    await productBox.clear();
-    await bomBox.clear();
-    await userBox.clear();
-    await workCenterBox.clear();
+    await UserScopedCache.clearOfflineBoxes();
 
     if (!context.mounted) return;
     Navigator.pushNamedAndRemoveUntil(context, '/login', (route) => false);
@@ -331,16 +310,6 @@ class AuthController {
         ],
       ),
     );
-  }
-
-  /// Stops the running background sync service, if active.
-  Future<void> _stopBackgroundService() async {
-    final service = FlutterBackgroundService();
-    final isRunning = await service.isRunning();
-    if (isRunning) {
-      service.invoke('stopService');
-      await Future.delayed(const Duration(seconds: 1));
-    }
   }
 
   /// Navigates user to Login or Get Started screen based on app onboarding state.

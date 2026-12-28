@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../../../../../core/colors/app_colors.dart';
+import '../../service/picker_search.dart';
 import '../../../../../shared/widgets/edit_dropdown_field.dart';
 import '../../../../../shared/widgets/field_label.dart';
 import '../../../../../shared/widgets/mobo/mobo_theme.dart';
@@ -156,6 +157,7 @@ class DetailRowWidget extends StatelessWidget {
           idNotNameShow: true,
           isFieldEdit: true,
           items: products.map((p) => p.toJson()).toList(),
+          onSearch: PickerSearches.products(products),
           value: selectedProductMap,
           errorText: errorText,
           onChanged: (value) => onProductChanged?.call(value),
@@ -175,6 +177,7 @@ class DetailRowWidget extends StatelessWidget {
           idNotNameShow: true,
           isFieldEdit: true,
           items: billOfMaterial.map((p) => p.toJson()).toList(),
+          onSearch: PickerSearches.boms(billOfMaterial),
           value: selectedBomMap,
           onChanged: (value) => onBomChanged?.call(value),
         );
@@ -247,6 +250,7 @@ class DetailRowWidget extends StatelessWidget {
           idNotNameShow: true,
           isFieldEdit: true,
           items: users.map((u) => u.toJson()).toList(),
+          onSearch: PickerSearches.users(users),
           value: selectedUserMap,
           onChanged: (value) => onUserChanged?.call(value),
         );

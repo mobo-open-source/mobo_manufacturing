@@ -26,7 +26,7 @@ import '../../core/company/infrastructure/company_refresh_bus.dart';
 import '../../core/company/providers/company_provider.dart';
 import '../../core/company/widgets/company_selector_widget.dart';
 import '../../core/providers/motion_provider.dart';
-import '../../service/background_service.dart';
+import '../../service/offline_lists.dart';
 import '../../shared/utils/image_utils.dart' show decodeBinaryImage;
 import '../../shared/widgets/snackbar.dart';
 import '../infrastructure/profile_refresh_bus.dart';
@@ -161,7 +161,7 @@ class _DashboardMoPageState extends State<DashboardMoPage> {
 
   /// Loads current user profile and updates avatar + account data.
   ///
-  /// Also initializes background service, fetches profile from backend,
+  /// Also refreshes the offline lists, fetches profile from backend,
   /// decodes avatar if available, and syncs it to stored accounts.
   Future<void> loadProfile() async {
     try {
@@ -178,7 +178,8 @@ class _DashboardMoPageState extends State<DashboardMoPage> {
   }
 
   Future<void> _fetchProfile() async {
-    await BackgroundService.initializeService();
+    // Not awaited: the pickers' lists are refreshed behind the dashboard.
+    unawaited(OfflineLists.refresh());
     final profileService = ProfileService();
     await profileService.initializeClient();
     await profileService.initializeClient();

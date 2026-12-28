@@ -3,9 +3,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../../../WorkOrders/model/work_order.dart';
 import '../../../../core/company/session/company_session_manager.dart';
 import '../../../../shared/utils/odoo_fields.dart';
-import '../../MoForm/models/bom.dart';
-import '../../MoForm/models/product.dart';
-import '../../MoForm/models/user_model.dart';
 import '../model/bom_model.dart';
 
 /// Service layer responsible for all Odoo RPC calls related to the MO (Manufacturing Order) list and creation screen.
@@ -202,77 +199,6 @@ class MoListService {
     }
   }
 
-  /// Loads all available products (product.product) from Odoo.
-  ///
-  /// Used to populate product selection dropdowns in MO creation.
-  Future<List<Product>> loadProducts() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      userId = prefs.getInt('userId') ?? 0;
-      final productItems =
-          await _call({
-                'model': 'product.product',
-                'method': 'search_read',
-                'args': [[]],
-                'kwargs': {},
-              })
-              as List<dynamic>?;
-
-      if (productItems != null) {
-        return productItems.map((item) => Product.fromJson(item)).toList();
-      }
-      return [];
-    } catch (e) {
-      return [];
-    }
-  }
-
-  /// Loads all Bills of Materials (mrp.bom) available in the system.
-  Future<List<Bom>> loadBom() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      userId = prefs.getInt('userId') ?? 0;
-      final bomDetails =
-          await _call({
-                'model': 'mrp.bom',
-                'method': 'search_read',
-                'args': [[]],
-                'kwargs': {},
-              })
-              as List<dynamic>?;
-
-      if (bomDetails != null) {
-        return bomDetails.map((item) => Bom.fromJson(item)).toList();
-      }
-      return [];
-    } catch (e) {
-      return [];
-    }
-  }
-
-  /// Loads all Odoo users (res.users) — typically for responsible person selection.
-  Future<List<UserModel>> loadUsers() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      userId = prefs.getInt('userId') ?? 0;
-      final userDetails =
-          await _call({
-                'model': 'res.users',
-                'method': 'search_read',
-                'args': [[]],
-                'kwargs': {},
-              })
-              as List<dynamic>?;
-
-      if (userDetails != null) {
-        return userDetails.map((item) => UserModel.fromJson(item)).toList();
-      }
-      return [];
-    } catch (e) {
-      return [];
-    }
-  }
-
   /// Creates a new Manufacturing Order (mrp.production) with raw moves and work orders.
   ///
   /// Expects moData map with:
@@ -405,28 +331,6 @@ class MoListService {
       // Fall through to the form's value.
     }
     return null;
-  }
-
-  /// Loads all activity types (mail.activity.type) for scheduling follow-ups.
-  Future<List<dynamic>> loadActivityType() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      userId = prefs.getInt('userId') ?? 0;
-
-      final activityType = await _call({
-        'model': 'mail.activity.type',
-        'method': 'search_read',
-        'args': [[]],
-        'kwargs': {},
-      });
-
-      if (activityType != null && activityType is List) {
-        return activityType;
-      }
-      return [];
-    } catch (e) {
-      return [];
-    }
   }
 
   /// Schedules one or more mail activities using mail.activity.schedule wizard.

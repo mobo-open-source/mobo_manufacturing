@@ -1,7 +1,6 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
-import 'package:flutter_background_service/flutter_background_service.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:hugeicons/hugeicons.dart';
 import 'package:loading_animation_widget/loading_animation_widget.dart';
@@ -365,16 +364,6 @@ class _SwitchCredentialsScreenState extends State<SwitchCredentialsScreen> {
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
-  }
-
-  Future<void> stopBackgroundService() async {
-    final service = FlutterBackgroundService();
-    final isRunning = await service.isRunning();
-
-    if (isRunning) {
-      service.invoke('stopService');
-      await Future.delayed(const Duration(seconds: 1));
-    } else {}
   }
 
   String _mapError(dynamic error) {

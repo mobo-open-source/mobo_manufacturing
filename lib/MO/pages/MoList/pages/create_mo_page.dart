@@ -2,6 +2,8 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import '../../../../WorkOrders/model/work_order.dart';
+import '../../../../service/offline_lists.dart';
+import '../../MoForm/service/picker_search.dart';
 import '../../../../core/company/session/company_session_manager.dart';
 import '../../../../globals.dart';
 import 'package:hive_ce/hive.dart';
@@ -250,10 +252,11 @@ class _CreateMOViewPageState extends State<CreateMOViewPage> {
   /// request failed) leaves what is on screen as it was.
   Future<void> _refreshFromServer() async {
     try {
+      final account = OfflineLists.account;
       final odooService = MoFormService();
       await odooService.initializeClient();
 
-      final fetchedProducts = await odooService.loadProducts();
+      final fetchedProducts = await odooService.loadProducts(refresh: true);
       final fetchedBoms = await odooService.loadBom();
       final fetchedUsers = await odooService.loadUsers();
       final fetchedWorkCenters = await odooService.loadWorkCenters();
@@ -262,68 +265,26 @@ class _CreateMOViewPageState extends State<CreateMOViewPage> {
       setState(() {
         if (fetchedProducts.isNotEmpty) products = fetchedProducts;
         if (fetchedBoms.isNotEmpty) billOfMaterial = fetchedBoms;
-        if (fetchedUsers.isNotEmpty) users = fetchedUsers;
+        if (fetchedUsers.isNotEmpty) {
+          final picked = _userById(selectedUser);
+          users = fetchedUsers;
+          if (picked != null) _keepUser(picked.id, picked.name);
+        }
         if (fetchedWorkCenters.isNotEmpty) workCenters = fetchedWorkCenters;
       });
       await _applyDefaultResponsible();
       if (mounted) setState(() {});
 
-      // Each cache is rewritten only when the server's list differs from it,
-      // so opening the form does not rewrite four boxes every time.
-      final productBox = await Hive.openBox<HiveProduct>('products');
-      if (_differs(productBox.values.map((p) => (p.id, p.name)), [
-        for (final p in fetchedProducts) (p.id, p.name),
-      ])) {
-        await productBox.clear();
-        await productBox.addAll(
-          fetchedProducts.map((p) => HiveProduct(id: p.id, name: p.name)),
-        );
-      }
-      final bomBox = await Hive.openBox<HiveBom>('bom');
-      if (_differs(bomBox.values.map((b) => (b.id, b.name)), [
-        for (final b in fetchedBoms) (b.id, b.name),
-      ])) {
-        await bomBox.clear();
-        await bomBox.addAll(
-          fetchedBoms.map((b) => HiveBom(id: b.id, name: b.name)),
-        );
-      }
-      final userBox = await Hive.openBox<HiveUserModel>('users');
-      if (_differs(userBox.values.map((u) => (u.id, u.name)), [
-        for (final u in fetchedUsers) (u.id, u.name),
-      ])) {
-        await userBox.clear();
-        await userBox.addAll(
-          fetchedUsers.map((u) => HiveUserModel(id: u.id, name: u.name)),
-        );
-      }
-      final workCenterBox = await Hive.openBox<HiveWorkCenter>('workCenters');
-      if (_differs(workCenterBox.values.map((w) => (w.id, w.name)), [
-        for (final w in fetchedWorkCenters) (w.id, w.name),
-      ])) {
-        await workCenterBox.clear();
-        await workCenterBox.addAll(
-          fetchedWorkCenters.map((w) => HiveWorkCenter(id: w.id, name: w.name)),
-        );
-      }
+      await OfflineLists.save(
+        account,
+        products: fetchedProducts,
+        boms: fetchedBoms,
+        users: fetchedUsers,
+        workCenters: fetchedWorkCenters,
+      );
     } catch (e) {
       // Offline or refused: the cached lists, if any, stay in use.
     }
-  }
-
-  /// Whether [fetched] — a non-empty answer from the server — differs from
-  /// what [cached] holds. An empty answer never replaces the cache.
-  static bool _differs(
-    Iterable<(int, String)> cached,
-    List<(int, String)> fetched,
-  ) {
-    if (fetched.isEmpty) return false;
-    final old = cached.toList();
-    if (old.length != fetched.length) return true;
-    for (var i = 0; i < old.length; i++) {
-      if (old[i] != fetched[i]) return true;
-    }
-    return false;
   }
 
   /// Pre-fills Responsible with the signed-in user, as Odoo does for a new MO.
@@ -338,12 +299,18 @@ class _CreateMOViewPageState extends State<CreateMOViewPage> {
     // The dropdown labels its pick from `users`; if the signed-in user isn't
     // in that list (e.g. an older cache), add them from the session instead of
     // showing a blank/unknown responsible.
-    if (!users.any((u) => u.id == uid)) {
+    if (_userById(uid) == null) {
       final name = session?.userName;
       if (name == null || name.isEmpty) return;
-      users = [...users, UserModel(id: uid, name: name)];
+      _keepUser(uid, name);
     }
     selectedUser = uid;
+  }
+
+  /// Adds a user the loaded list does not have, so the field can name them.
+  void _keepUser(int id, String name) {
+    if (_userById(id) != null) return;
+    users = [...users, UserModel(id: id, name: name)];
   }
 
   /// The user with [id] from [users], or null when it isn't listed.
@@ -379,6 +346,10 @@ class _CreateMOViewPageState extends State<CreateMOViewPage> {
       selectedProduct != null &&
       (double.tryParse(_productQtyController.text) ?? 0) > 0;
 
+  /// Name of [selectedProduct] as the server gave it, for a product the loaded
+  /// list does not have: found by searching, or set by its BoM.
+  String? _foundProductName;
+
   /// Builds the product selection row with auto BOM loading logic.
   ///
   /// When a product is selected, attempts to load associated BOMs,
@@ -387,7 +358,10 @@ class _CreateMOViewPageState extends State<CreateMOViewPage> {
     final selected = selectedProduct != null
         ? products.firstWhere(
             (p) => p.id == selectedProduct,
-            orElse: () => Product(id: selectedProduct!, name: 'Unknown'),
+            orElse: () => Product(
+              id: selectedProduct!,
+              name: _foundProductName ?? 'Unknown',
+            ),
           )
         : null;
 
@@ -418,6 +392,7 @@ class _CreateMOViewPageState extends State<CreateMOViewPage> {
         final seq = ++_bomLoadSeq;
         setState(() {
           selectedProduct = productId;
+          _foundProductName = value?['name'] as String?;
           _productBoms = [];
           selectedBom = null;
           _setBomComponents([]);
@@ -478,6 +453,7 @@ class _CreateMOViewPageState extends State<CreateMOViewPage> {
       final variantId = bomHeader?['variant_id'];
       if (syncProduct && variantId is int && variantId > 0) {
         selectedProduct = variantId;
+        _foundProductName = bomHeader?['variant_name'] as String?;
       }
     });
 
@@ -681,6 +657,10 @@ class _CreateMOViewPageState extends State<CreateMOViewPage> {
       onUserChanged: (value) {
         setState(() {
           selectedUser = value?['id'];
+          final name = value?['name'];
+          if (selectedUser != null && name is String) {
+            _keepUser(selectedUser!, name);
+          }
         });
       },
     );
@@ -1614,6 +1594,7 @@ class _CreateMOViewPageState extends State<CreateMOViewPage> {
                                 idNotNameShow: true,
                                 isFieldEdit: true,
                                 items: products.map((p) => p.toJson()).toList(),
+                                onSearch: PickerSearches.products(products),
                                 onChanged: (value) {
                                   selectedComponents = value?['id'];
                                   selectedComponentName = value?['name'] ?? '';
@@ -1832,8 +1813,12 @@ class _CreateMOViewPageState extends State<CreateMOViewPage> {
                       final productName = products
                           .firstWhere(
                             (p) => p.id == comp.productId,
-                            orElse: () =>
-                                Product(id: comp.productId, name: "Unknown"),
+                            orElse: () => Product(
+                              id: comp.productId,
+                              name: comp.productName.isEmpty
+                                  ? 'Unknown'
+                                  : comp.productName,
+                            ),
                           )
                           .name;
 

@@ -26,7 +26,6 @@ Versions are the ones in `pubspec.lock`.
 | [equatable](https://pub.dev/packages/equatable) | 2.0.8 | MIT |
 | [file_picker](https://pub.dev/packages/file_picker) | 10.3.10 | MIT |
 | [fl_chart](https://pub.dev/packages/fl_chart) | 0.68.0 | MIT |
-| [flutter_background_service](https://pub.dev/packages/flutter_background_service) | 5.1.0 | MIT |
 | [flutter_bloc](https://pub.dev/packages/flutter_bloc) | 9.1.1 | MIT |
 | [flutter_inappwebview](https://pub.dev/packages/flutter_inappwebview) | 6.1.5 | Apache-2.0 |
 | [flutter_rating_bar](https://pub.dev/packages/flutter_rating_bar) | 4.0.1 | MIT |
@@ -113,9 +112,6 @@ Versions are the ones in `pubspec.lock`.
 | [file_selector_platform_interface](https://pub.dev/packages/file_selector_platform_interface) | 2.7.0 | BSD-3-Clause |
 | [file_selector_windows](https://pub.dev/packages/file_selector_windows) | 0.9.3+5 | BSD-3-Clause |
 | [fixnum](https://pub.dev/packages/fixnum) | 1.1.1 | BSD-3-Clause |
-| [flutter_background_service_android](https://pub.dev/packages/flutter_background_service_android) | 6.3.1 | MIT |
-| [flutter_background_service_ios](https://pub.dev/packages/flutter_background_service_ios) | 5.0.3 | MIT |
-| [flutter_background_service_platform_interface](https://pub.dev/packages/flutter_background_service_platform_interface) | 5.1.2 | MIT |
 | [flutter_inappwebview_android](https://pub.dev/packages/flutter_inappwebview_android) | 1.1.3 | Apache-2.0 |
 | [flutter_inappwebview_internal_annotations](https://pub.dev/packages/flutter_inappwebview_internal_annotations) | 1.3.0 | Apache-2.0 |
 | [flutter_inappwebview_ios](https://pub.dev/packages/flutter_inappwebview_ios) | 1.1.2 | Apache-2.0 |

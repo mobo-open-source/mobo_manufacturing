@@ -275,9 +275,9 @@ class MoFormBloc extends Bloc<MoFormEvent, MoFormState> {
   /// Whether [productId] is lot/serial tracked, from what is already loaded:
   /// the products list, else the component line [moveId] being edited.
   ///
-  /// Unknown means "not tracked" — the previous behaviour — rather than an
-  /// extra round trip on every edit.
-  bool _isTracked(int productId, {int? moveId}) {
+  /// Odoo is asked only when the products list is not complete, for a product
+  /// found by searching. Unknown otherwise means "not tracked".
+  Future<bool> _isTracked(int productId, {int? moveId}) async {
     for (final product in state.products) {
       if (product.id == productId) return product.isTracked;
     }
@@ -288,7 +288,8 @@ class MoFormBloc extends Bloc<MoFormEvent, MoFormState> {
         }
       }
     }
-    return false;
+    if (state.products.length < MoFormService.pickerLimit) return false;
+    return moFormService.isProductTracked(productId);
   }
 
   /// Id of the order on screen, or 0 before it has loaded.
@@ -1378,7 +1379,7 @@ class MoFormBloc extends Bloc<MoFormEvent, MoFormState> {
         event.productId,
         event.productName,
         // A tracked component's quantity comes from its lot lines.
-        _isTracked(event.productId, moveId: event.productMoveId)
+        await _isTracked(event.productId, moveId: event.productMoveId)
             ? null
             : event.quantity,
         event.toConsume,
@@ -1416,7 +1417,7 @@ class MoFormBloc extends Bloc<MoFormEvent, MoFormState> {
         event.productId,
         event.productName,
         event.toConsume,
-        _isTracked(event.productId) ? null : event.quantity,
+        await _isTracked(event.productId) ? null : event.quantity,
         event.moProductId,
       );
       final data = await _readMo(event.moId);

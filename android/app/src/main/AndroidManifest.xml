@@ -1,5 +1,4 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET"/>
 
     <uses-permission android:name="android.permission.CAMERA" />
@@ -36,23 +35,6 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
-        <!-- The plugin exports these three. Only this app and the system start
-             them, and neither needs them exported. -->
-        <service
-            android:name="id.flutter.flutter_background_service.BackgroundService"
-            android:enabled="true"
-            android:exported="false"
-            tools:replace="android:exported" />
-        <receiver
-            android:name="id.flutter.flutter_background_service.WatchdogReceiver"
-            android:enabled="true"
-            android:exported="false"
-            tools:replace="android:exported" />
-        <receiver
-            android:name="id.flutter.flutter_background_service.BootReceiver"
-            android:enabled="true"
-            android:exported="false"
-            tools:replace="android:exported" />
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
         <meta-data
