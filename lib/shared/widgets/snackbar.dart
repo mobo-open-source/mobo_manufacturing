@@ -1,8 +1,8 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/foundation.dart';
 
 import '../../core/colors/app_colors.dart';
 import '../../core/navigation/global_keys.dart';
+import '../utils/odoo_error.dart';
 
 /// Defines supported snackbar visual categories.
 /// Used to decide icon, color and semantic meaning.
@@ -35,6 +35,14 @@ class CustomSnackbar {
     SnackbarType type = SnackbarType.info,
     Duration duration = const Duration(seconds: 3),
   }) {
+    // An error toast only ever shows readable text. Callers build messages
+    // from exceptions in many places, and a raw one — a JSON payload, a
+    // traceback, a stray `}]` — must never reach the screen.
+    if (type == SnackbarType.error) {
+      message = readableErrorText(message);
+      duration = _timeToRead(message, duration);
+    }
+
     try {
       // Prevent crashes if context is already unmounted
       if (!context.mounted) {
@@ -66,20 +74,33 @@ class CustomSnackbar {
         }
 
         _showWithMessenger(messenger, themeCtx, title, message, type, duration);
-      } catch (e) {}
+      } catch (e) {
+        // The app is closing: there is nowhere left to show it.
+      }
     }
 
     WidgetsBinding.instance.addPostFrameCallback((_) => tryShow());
   }
 
+  /// An error is read once and then acted on, so it stays up long enough to
+  /// read: [minimum], or about 2.5s plus 45ms a character if that is longer,
+  /// never more than 10s. A sentence from Odoo can run to a few lines, and the
+  /// default 3s was gone before it was read.
+  static Duration _timeToRead(String message, Duration minimum) {
+    final reading = Duration(milliseconds: 2500 + message.length * 45);
+    const longest = Duration(seconds: 10);
+    final capped = reading > longest ? longest : reading;
+    return capped > minimum ? capped : minimum;
+  }
+
   static void _showWithMessenger(
-      ScaffoldMessengerState messenger,
-      BuildContext? themeContext,
-      String title,
-      String message,
-      SnackbarType type,
-      Duration duration,
-      ) {
+    ScaffoldMessengerState messenger,
+    BuildContext? themeContext,
+    String title,
+    String message,
+    SnackbarType type,
+    Duration duration,
+  ) {
     try {
       if (!messenger.mounted) {
         return;
@@ -101,7 +122,9 @@ class CustomSnackbar {
 
       try {
         messenger.hideCurrentSnackBar();
-      } catch (e) {}
+      } catch (_) {
+        // None was showing.
+      }
 
       try {
         messenger.showSnackBar(
@@ -152,8 +175,12 @@ class CustomSnackbar {
             elevation: 8,
           ),
         );
-      } catch (e) {}
-    } catch (e) {}
+      } catch (_) {
+        // No Scaffold on screen to show it in.
+      }
+    } catch (_) {
+      // The messenger was disposed meanwhile.
+    }
   }
 
   /// Internal helper: returns icon + colors for each snackbar type
@@ -163,7 +190,7 @@ class CustomSnackbar {
         return _SnackbarColors(
           icon: Icons.info_outline,
           iconColor: Colors.blue[300]!,
-          iconBackgroundColor: Colors.blue.withOpacity(0.2),
+          iconBackgroundColor: Colors.blue.withValues(alpha: 0.2),
           backgroundColor: isDark
               ? AppColors.infoBackgroundDark
               : AppColors.infoBackgroundLight,
@@ -172,7 +199,7 @@ class CustomSnackbar {
         return _SnackbarColors(
           icon: Icons.check_circle_outline,
           iconColor: Colors.green[300]!,
-          iconBackgroundColor: Colors.green.withOpacity(0.2),
+          iconBackgroundColor: Colors.green.withValues(alpha: 0.2),
           backgroundColor: isDark
               ? AppColors.successBackgroundDark
               : AppColors.successBackgroundLight,
@@ -181,7 +208,7 @@ class CustomSnackbar {
         return _SnackbarColors(
           icon: Icons.warning_outlined,
           iconColor: Colors.orange[300]!,
-          iconBackgroundColor: Colors.orange.withOpacity(0.2),
+          iconBackgroundColor: Colors.orange.withValues(alpha: 0.2),
           backgroundColor: isDark
               ? AppColors.warningBackgroundDark
               : AppColors.warningBackgroundLight,
@@ -190,7 +217,7 @@ class CustomSnackbar {
         return _SnackbarColors(
           icon: Icons.error_outline,
           iconColor: Colors.red[300]!,
-          iconBackgroundColor: Colors.red.withOpacity(0.2),
+          iconBackgroundColor: Colors.red.withValues(alpha: 0.2),
           backgroundColor: isDark
               ? AppColors.errorBackgroundDark
               : AppColors.errorBackgroundLight,

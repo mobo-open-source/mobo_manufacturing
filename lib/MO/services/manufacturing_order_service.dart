@@ -1,6 +1,9 @@
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/company/session/company_session_manager.dart';
+import '../../shared/utils/odoo_fields.dart';
+import 'mo_delay_support.dart';
+import 'mo_filters.dart';
 
 /// Core service for all Odoo RPC operations related to Manufacturing Orders (mrp.production).
 ///
@@ -14,6 +17,25 @@ class ManufacturingOrderService {
   int? userId;
   int? companyId;
   String url = '';
+
+  /// Sends one `call_kw` payload to Odoo. Injectable so the RPC layer can be
+  /// faked in unit tests; defaults to the signed-in company session.
+  final Future<dynamic> Function(Map<String, dynamic> payload) _call;
+
+  ManufacturingOrderService({
+    Future<dynamic> Function(Map<String, dynamic> payload)? call,
+  }) : _call =
+           call ??
+           ((payload) => CompanySessionManager.callKwWithCompany(payload));
+
+  final MoDelaySupport _delaySupport = MoDelaySupport();
+
+  /// Whether the *Delays* filter should use `is_delayed`; only asked of the
+  /// server when that filter is actually in use.
+  Future<bool> _hasIsDelayedFor(List<String> filters) =>
+      filters.contains('delays')
+      ? _delaySupport.hasIsDelayed(_call)
+      : Future.value(false);
 
   /// Initializes Odoo session using current company context.
   /// Throws exception if no active session is found.
@@ -50,73 +72,15 @@ class ManufacturingOrderService {
         ];
       }
 
-      // Build complex status filter domain
-      if (selectedFilters.isNotEmpty) {
-        List<dynamic> statusDomain = [];
-        for (var filter in selectedFilters) {
-          switch (filter) {
-            case "to_do":
-              statusDomain.add([
-                'state',
-                'in',
-                ['draft', 'confirmed', 'progress', 'to_close'],
-              ]);
-              break;
-            case "done":
-              statusDomain.add(['state', '=', 'done']);
-              break;
-            case "cancel":
-              statusDomain.add(['state', '=', 'cancel']);
-              break;
-            case "draft":
-              statusDomain.add(['state', '=', 'draft']);
-              break;
-            case "confirm":
-              statusDomain.add(['state', '=', 'confirmed']);
-              break;
-            case "planned":
-              statusDomain.add(['is_planned', '=', true]);
-              break;
-            case "progress":
-              statusDomain.add(['state', '=', 'progress']);
-              break;
-            case "close":
-              statusDomain.add(['state', '=', 'to_close']);
-              break;
-            case "waiting_components":
-              statusDomain.add([
-                'reservation_state',
-                'in',
-                ['waiting', 'confirmed'],
-              ]);
-              break;
-            case "mo_ready":
-              statusDomain.add(['reservation_state', '=', 'assigned']);
-              break;
-            case "delays":
-              statusDomain.add('|');
-              statusDomain.add(['delay_alert_date', '!=', false]);
-              statusDomain.add('&');
-              statusDomain.add([
-                'date_deadline',
-                '<',
-                DateTime.now().toIso8601String(),
-              ]);
-              statusDomain.add(['state', '=', 'confirmed']);
-              break;
-            case "late_components":
-              statusDomain.add(['components_availability_state', '=', 'late']);
-              break;
-          }
-        }
-
-        if (statusDomain.isNotEmpty) {
-          if (statusDomain.length > 1) {
-            domain.add('|');
-          }
-          domain.addAll(statusDomain);
-        }
-      }
+      // What Odoo's own action lists, then the filter sheet's alternatives
+      // (see `mo_filters.dart`).
+      domain.addAll(manufacturingOrderBaseDomain);
+      domain.addAll(
+        manufacturingOrderFilterDomain(
+          selectedFilters,
+          hasIsDelayed: await _hasIsDelayedFor(selectedFilters),
+        ),
+      );
 
       final kwargs = <String, dynamic>{};
 
@@ -124,7 +88,7 @@ class ManufacturingOrderService {
         kwargs['limit'] = itemsPerPage;
         kwargs['offset'] = offset;
       } else {}
-      final count = await CompanySessionManager.callKwWithCompany({
+      final count = await _call({
         'model': 'mrp.production',
         'method': 'search_count',
         'args': [domain],
@@ -146,6 +110,7 @@ class ManufacturingOrderService {
     String searchTerm = '',
     String selectedView = "list",
     List<String> selectedFilters = const [],
+    String? order,
   }) async {
     try {
       final offset = page * itemsPerPage;
@@ -164,80 +129,26 @@ class ManufacturingOrderService {
         ];
       }
 
-      if (selectedFilters.isNotEmpty) {
-        List<dynamic> statusDomain = [];
-        for (var filter in selectedFilters) {
-          switch (filter) {
-            case "to_do":
-              statusDomain.add([
-                'state',
-                'in',
-                ['draft', 'confirmed', 'progress', 'to_close'],
-              ]);
-              break;
-            case "done":
-              statusDomain.add(['state', '=', 'done']);
-              break;
-            case "cancel":
-              statusDomain.add(['state', '=', 'cancel']);
-              break;
-            case "draft":
-              statusDomain.add(['state', '=', 'draft']);
-              break;
-            case "confirm":
-              statusDomain.add(['state', '=', 'confirmed']);
-              break;
-            case "planned":
-              statusDomain.add(['is_planned', '=', true]);
-              break;
-            case "progress":
-              statusDomain.add(['state', '=', 'progress']);
-              break;
-            case "close":
-              statusDomain.add(['state', '=', 'to_close']);
-              break;
-            case "waiting_components":
-              statusDomain.add([
-                'reservation_state',
-                'in',
-                ['waiting', 'confirmed'],
-              ]);
-              break;
-            case "mo_ready":
-              statusDomain.add(['reservation_state', '=', 'assigned']);
-              break;
-            case "delays":
-              statusDomain.add('|');
-              statusDomain.add(['delay_alert_date', '!=', false]);
-              statusDomain.add('&');
-              statusDomain.add([
-                'date_deadline',
-                '<',
-                DateTime.now().toIso8601String(),
-              ]);
-              statusDomain.add(['state', '=', 'confirmed']);
-              break;
-            case "late_components":
-              statusDomain.add(['components_availability_state', '=', 'late']);
-              break;
-          }
-        }
+      domain.addAll(manufacturingOrderBaseDomain);
+      domain.addAll(
+        manufacturingOrderFilterDomain(
+          selectedFilters,
+          hasIsDelayed: await _hasIsDelayedFor(selectedFilters),
+        ),
+      );
+      // No order is Odoo's own: starred first, then the earliest start.
+      final kwargs = <String, dynamic>{if (order != null) 'order': order};
 
-        if (statusDomain.isNotEmpty) {
-          if (statusDomain.length > 1) {
-            domain.add('|');
-          }
-          domain.addAll(statusDomain);
-        }
-      }
-      final kwargs = <String, dynamic>{};
-
-      if (selectedView != "calendar") {
+      // A page size of 0 means "everything" (the calendar and graph load every
+      // order). Odoo 17-19 read `limit: 0` as no limit, but Odoo 20's Query
+      // emits `LIMIT 0` and the server returns no rows at all — so the paging
+      // keys are only sent for a real page.
+      if (selectedView != "calendar" && itemsPerPage > 0) {
         kwargs['limit'] = itemsPerPage;
         kwargs['offset'] = offset;
-      } else {}
+      }
 
-      final moItems = await CompanySessionManager.callKwWithCompany({
+      final moItems = await _call({
         'model': 'mrp.production',
         'method': 'search_read',
         'args': [domain],
@@ -254,7 +165,7 @@ class ManufacturingOrderService {
   Future<List<dynamic>> loadMo(int moId) async {
     try {
       final moItems =
-          await CompanySessionManager.callKwWithCompany({
+          await _call({
                 'model': 'mrp.production',
                 'method': 'search_read',
                 'args': [
@@ -277,7 +188,7 @@ class ManufacturingOrderService {
     final prefs = await SharedPreferences.getInstance();
     userId = prefs.getInt('userId') ?? 0;
 
-    final productItems = await CompanySessionManager.callKwWithCompany({
+    final productItems = await _call({
       'model': 'product.product',
       'method': 'search_read',
       'args': [
@@ -298,7 +209,7 @@ class ManufacturingOrderService {
       userId = prefs.getInt('userId') ?? 0;
 
       final productItems =
-          await CompanySessionManager.callKwWithCompany({
+          await _call({
                 'model': 'stock.move.line',
                 'method': 'search_read',
                 'args': [
@@ -327,7 +238,7 @@ class ManufacturingOrderService {
       userId = prefs.getInt('userId') ?? 0;
 
       final scrapItems =
-          await CompanySessionManager.callKwWithCompany({
+          await _call({
                 'model': 'stock.scrap',
                 'method': 'search_read',
                 'args': [
@@ -356,7 +267,7 @@ class ManufacturingOrderService {
       userId = prefs.getInt('userId') ?? 0;
 
       final unbuildItems =
-          await CompanySessionManager.callKwWithCompany({
+          await _call({
                 'model': 'mrp.unbuild',
                 'method': 'search_read',
                 'args': [
@@ -385,16 +296,16 @@ class ManufacturingOrderService {
     String productName,
     double toConsume,
     double quantity,
-    int product_id,
+    int moProductId,
   ) async {
     try {
-      final result = await CompanySessionManager.callKwWithCompany({
+      final result = await _call({
         'model': 'mrp.production',
         'method': 'write',
         'args': [
           moId,
           {
-            'product_id': product_id,
+            'product_id': moProductId,
             'move_raw_ids': [
               [
                 0,
@@ -418,6 +329,10 @@ class ManufacturingOrderService {
   }
 
   /// Updates an existing stock move (raw material line).
+  ///
+  /// `name` is only sent where the server still has it — Odoo 19 removed it
+  /// from `stock.move`, and an unknown key makes `write()` reject the whole
+  /// payload. See [OdooFields].
   Future<bool> updateProductMove(
     int moveId,
     int productId,
@@ -426,17 +341,21 @@ class ManufacturingOrderService {
     double toConsume,
   ) async {
     try {
-      final response = await CompanySessionManager.callKwWithCompany({
+      final values = <String, dynamic>{
+        'product_id': productId,
+        'quantity': quantity,
+        'product_uom_qty': toConsume,
+      };
+      if (await OdooFields.has('stock.move', 'name')) {
+        values['name'] = productName;
+      }
+
+      final response = await _call({
         'model': 'stock.move',
         'method': 'write',
         'args': [
           [moveId],
-          {
-            'product_id': productId,
-            'name': productName,
-            'quantity': quantity,
-            'product_uom_qty': toConsume,
-          },
+          values,
         ],
         'kwargs': {},
       });
@@ -449,7 +368,7 @@ class ManufacturingOrderService {
   /// Marks a stock move as picked/consumed or un-picked.
   Future<bool> updateConsume(int moveId, bool consume) async {
     try {
-      final response = await CompanySessionManager.callKwWithCompany({
+      final response = await _call({
         'model': 'stock.move',
         'method': 'write',
         'args': [
@@ -467,7 +386,7 @@ class ManufacturingOrderService {
   /// Deletes a stock move (raw material line) from MO.
   Future<bool> deleteProductMove(int moveId) async {
     try {
-      final response = await CompanySessionManager.callKwWithCompany({
+      final response = await _call({
         'model': 'stock.move',
         'method': 'unlink',
         'args': [
@@ -484,7 +403,9 @@ class ManufacturingOrderService {
   /// Starts a work order (sets to in-progress).
   Future<dynamic> startWorkOrder(int moId, int workOrderId) async {
     try {
-      final response = await CompanySessionManager.callKwWithCompany({
+      // Odoo 18+ `button_start` returns None, not True, so success is "no
+      // exception" rather than a non-null response.
+      await _call({
         'model': 'mrp.workorder',
         'method': 'button_start',
         'args': [
@@ -492,7 +413,7 @@ class ManufacturingOrderService {
         ],
         'kwargs': {},
       });
-      return response != null;
+      return true;
     } catch (e) {
       return false;
     }
@@ -501,7 +422,7 @@ class ManufacturingOrderService {
   /// Finishes/completes a work order.
   Future<dynamic> stopWorkOrder(int moId, int workOrderId) async {
     try {
-      final response = await CompanySessionManager.callKwWithCompany({
+      final response = await _call({
         'model': 'mrp.workorder',
         'method': 'button_finish',
         'args': [
@@ -518,7 +439,9 @@ class ManufacturingOrderService {
   /// Pauses a work order (sets to pending).
   Future<dynamic> pauseWorkOrder(int moId, int workOrderId) async {
     try {
-      final response = await CompanySessionManager.callKwWithCompany({
+      // Odoo 18+ `button_pending` returns None, not True, so success is "no
+      // exception" rather than a non-null response.
+      await _call({
         'model': 'mrp.workorder',
         'method': 'button_pending',
         'args': [
@@ -526,7 +449,7 @@ class ManufacturingOrderService {
         ],
         'kwargs': {},
       });
-      return response != null;
+      return true;
     } catch (e) {
       return false;
     }
@@ -541,7 +464,7 @@ class ManufacturingOrderService {
     String description,
   ) async {
     try {
-      final response = await CompanySessionManager.callKwWithCompany({
+      final response = await _call({
         'model': 'mrp.workcenter.productivity',
         'method': 'create',
         'args': [
@@ -556,7 +479,7 @@ class ManufacturingOrderService {
         'kwargs': {},
       });
 
-      await CompanySessionManager.callKwWithCompany({
+      await _call({
         'model': 'mrp.workcenter.productivity',
         'method': 'button_block',
         'args': [
@@ -577,7 +500,7 @@ class ManufacturingOrderService {
     int workCenterId,
   ) async {
     try {
-      final response = await CompanySessionManager.callKwWithCompany({
+      final response = await _call({
         'model': 'mrp.workorder',
         'method': 'button_unblock',
         'args': [
@@ -598,7 +521,7 @@ class ManufacturingOrderService {
     int id,
   ) async {
     try {
-      final response = await CompanySessionManager.callKwWithCompany({
+      final response = await _call({
         'model': 'mrp.production',
         'method': 'write',
         'args': [
@@ -608,75 +531,6 @@ class ManufacturingOrderService {
         'kwargs': {},
       });
       return response != null;
-    } catch (e) {
-      return false;
-    }
-  }
-
-  /// Creates and validates an unbuild order (mrp.unbuild) for the given MO.
-  Future<dynamic> unbuildMo(dynamic moId) async {
-    try {
-      final create = await CompanySessionManager.callKwWithCompany({
-        'model': 'mrp.unbuild',
-        'method': 'create',
-        'args': [
-          {
-            'mo_id': moId['id'],
-            'product_id': (moId['product_id'] is List)
-                ? moId['product_id'][0]
-                : null,
-            'product_qty': moId['product_qty'],
-            'lot_id': (moId['lot_producing_id'] is List)
-                ? moId['lot_producing_id'][0]
-                : null,
-          },
-        ],
-        'kwargs': {},
-      });
-
-      if (create != null) {
-        final response = await CompanySessionManager.callKwWithCompany({
-          'model': 'mrp.unbuild',
-          'method': 'action_validate',
-          'args': [
-            [create],
-          ],
-          'kwargs': {},
-        });
-
-        return response != null;
-      }
-
-      return false;
-    } catch (e) {
-      return false;
-    }
-  }
-
-  /// Creates and validates a scrap record (stock.scrap) linked to the MO.
-  Future<dynamic> scrapMo(moDetails) async {
-    try {
-      final create = await CompanySessionManager.callKwWithCompany({
-        'model': 'stock.scrap',
-        'method': 'create',
-        'args': [moDetails],
-        'kwargs': {},
-      });
-
-      if (create != null) {
-        final response = await CompanySessionManager.callKwWithCompany({
-          'model': 'stock.scrap',
-          'method': 'action_validate',
-          'args': [
-            [create],
-          ],
-          'kwargs': {},
-        });
-
-        return response != null;
-      }
-
-      return false;
     } catch (e) {
       return false;
     }

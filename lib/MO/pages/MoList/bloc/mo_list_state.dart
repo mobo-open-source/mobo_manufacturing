@@ -26,8 +26,7 @@ class MOListLoaded extends MOListState {
   final List<String> selectedFilters;
   final String? selectedGroupBy;
   final String? selectedStartDateUnit;
-  final List<Map<String, dynamic>>
-  groupedMos;
+  final List<Map<String, dynamic>> groupedMos;
   final Map<String, bool> groupExpanded;
 
   const MOListLoaded({
@@ -62,7 +61,13 @@ class MOListLoaded extends MOListState {
       } else if (selectedGroupBy == "status") {
         groupKey = mo['state'] as String? ?? 'Unknown';
       } else if (selectedGroupBy == "group") {
-        groupKey = mo['procurement_group_id']?[1] as String? ?? 'No Group';
+        // `procurement_group_id` went away in Odoo 19 (the procurement.group
+        // model was dropped); `production_group_id` is its replacement. Odoo
+        // sends `false` for an empty many2one, hence the type test.
+        groupKey =
+            _many2oneName(mo['procurement_group_id']) ??
+            _many2oneName(mo['production_group_id']) ??
+            'No Group';
       } else {
         groupKey = 'Ungrouped';
       }
@@ -83,6 +88,11 @@ class MOListLoaded extends MOListState {
 
     return copyWith(groupedMos: newGrouped, groupExpanded: newExpanded);
   }
+
+  /// Display name of a many2one value (`[id, name]`), or null when it is empty
+  /// (`false`) or the field is not on this server version.
+  static String? _many2oneName(dynamic value) =>
+      value is List && value.length > 1 ? value[1]?.toString() : null;
 
   /// Human-readable string showing current page range (used in pagination UI)
   /// Example: "1-40", "41-80", or "141-152" if fewer items on last page
@@ -140,11 +150,8 @@ class MOListError extends MOListState {
   final String? message;
   final bool catchError;
 
-  const MOListError({
-    this.message,
-    this.catchError = true,
-  });
+  const MOListError({this.message, this.catchError = true});
 
   @override
-  List<Object?> get props => [message,catchError];
+  List<Object?> get props => [message, catchError];
 }

@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../session/company_session_manager.dart';
+import '../../../shared/utils/odoo_error.dart';
 
 /// Manages company selection, allowed companies list, and switching logic.
 ///
@@ -68,13 +69,70 @@ class CompanyProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Forgets the companies of the outgoing account.
+  ///
+  /// This provider is registered at the root of the app, so an account switch
+  /// does not recreate it. Leaving the previous user's companies in place would
+  /// show them in the company selector and, worse, keep injecting their ids as
+  /// `allowed_company_ids` on every request.
+  void reset() {
+    _companies = [];
+    _selectedCompanyId = null;
+    _selectedAllowedCompanyIds = [];
+    _loading = false;
+    _switching = false;
+    _error = null;
+    notifyListeners();
+  }
+
+  /// Set once the choice stored by an earlier build has been looked at, see
+  /// [initialAllowedCompanies].
+  static const String _legacyScopeCheckedKey = 'allowed_companies_default_v2';
+
+  /// The companies whose records the app reads (`allowed_company_ids`): the
+  /// ones stored from an earlier choice that the user still belongs to, or —
+  /// with none — only the [active] company, or the first of [userCompanyIds]
+  /// when that one is not theirs.
+  ///
+  /// Starting from every company of the user would make each number — work
+  /// orders, manufacturing orders — a sum over companies while the header names
+  /// one, and differ from Odoo, whose web client starts with only the active
+  /// company ticked. More companies are ticked in the company selector.
+  ///
+  /// Earlier builds ticked every company until told otherwise and stored that,
+  /// which a stored choice of every company cannot be told from. With
+  /// [dropLegacyDefault] — once per install — it is taken for that default and
+  /// replaced by the active company; the user ticks the others again if they
+  /// want them.
+  ///
+  /// [userCompanyIds] must not be empty.
+  @visibleForTesting
+  static List<int> initialAllowedCompanies({
+    required List<int> userCompanyIds,
+    required List<int> restored,
+    required int? active,
+    bool dropLegacyDefault = false,
+  }) {
+    final stillAllowed = restored.where(userCompanyIds.contains).toList();
+    final isEveryCompany =
+        stillAllowed.toSet().length == userCompanyIds.toSet().length;
+    if (stillAllowed.isNotEmpty && !(dropLegacyDefault && isEveryCompany)) {
+      return stillAllowed;
+    }
+
+    return [
+      active != null && userCompanyIds.contains(active)
+          ? active
+          : userCompanyIds.first,
+    ];
+  }
+
   /// Initializes companies, restores saved selections, and syncs with server.
   Future<void> initialize() async {
     _loading = true;
     _error = null;
     notifyListeners();
     try {
-
       // No session → reset state
       final session = await CompanySessionManager.getCurrentSession();
       if (session == null || session.userId == null) {
@@ -165,13 +223,14 @@ class CompanyProvider extends ChangeNotifier {
           (companyIds.isNotEmpty ? companyIds.first : null);
       _selectedCompanyId = desiredId;
 
-      List<int> defaultAllowed = companyIds;
-      final restoredValid = restoredAllowed
-          .where((id) => companyIds.contains(id))
-          .toList();
-      _selectedAllowedCompanyIds = restoredValid.isNotEmpty
-          ? restoredValid
-          : defaultAllowed;
+      final legacyChecked = prefs.getBool(_legacyScopeCheckedKey) ?? false;
+      _selectedAllowedCompanyIds = initialAllowedCompanies(
+        userCompanyIds: companyIds,
+        restored: restoredAllowed,
+        active: desiredId,
+        dropLegacyDefault: !legacyChecked,
+      );
+      if (!legacyChecked) await prefs.setBool(_legacyScopeCheckedKey, true);
 
       // Ensure selected company is always allowed
       if (_selectedCompanyId != null &&
@@ -223,7 +282,12 @@ class CompanyProvider extends ChangeNotifier {
           await CompanySessionManager.refreshSession();
           await CompanySessionManager.restoreSession(companyId: pendingId);
           await prefs.remove('pending_company_id');
-        } catch (_) {}
+        } catch (e) {
+          _error = odooErrorMessage(
+            e,
+            fallback: 'Could not switch the company. Please try again.',
+          );
+        }
       } else if (desiredId != null &&
           currentCompanyId != desiredId &&
           companyIds.contains(desiredId)) {
@@ -231,15 +295,23 @@ class CompanyProvider extends ChangeNotifier {
           await _applyCompanyOnServer(session.userId!, desiredId);
           await CompanySessionManager.refreshSession();
           await CompanySessionManager.restoreSession(companyId: desiredId);
-        } catch (_) {}
+        } catch (e) {
+          _error = odooErrorMessage(
+            e,
+            fallback: 'Could not switch the company. Please try again.',
+          );
+        }
       }
     } catch (e) {
       try {
         if (_companies.isEmpty) {
-          _error = e.toString();
+          _error = odooErrorMessage(
+            e,
+            fallback: 'Could not load the companies. Please try again.',
+          );
         }
       } catch (_) {
-        _error = e.toString();
+        _error = 'Could not load the companies. Please try again.';
       }
     } finally {
       _loading = false;

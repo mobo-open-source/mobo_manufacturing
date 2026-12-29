@@ -27,15 +27,11 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>
-	<string>This app requires camera access to scan barcodes and capture images for manufacturing orders.</string>
-	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-	<string>This app uses your location to provide location-based manufacturing and delivery features even when running in the background.</string>
-	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>This app uses your location to provide location-based manufacturing and delivery features.</string>
-	<key>NSMicrophoneUsageDescription</key>
-	<string>This app requires microphone access for audio features.</string>
+	<string>Take a photo to use as your profile picture.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Use Face ID to unlock the app when App Lock is on.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>This app requires access to the photo library to allow you to upload and attach images to manufacturing orders and reports.</string>
+	<string>Choose a photo to use as your profile picture.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
@@ -76,19 +72,15 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
-	<key>CADisableMinimumFrameDurationOnPhone</key>
-	<true/>
-	<key>UIApplicationSupportsIndirectInputEvents</key>
-	<true/>
-	<key>NSPhotoLibraryUsageDescription</key>
-	<string>This app requires access to the photo library to allow you to upload and attach images to manufacturing orders and reports.</string>
-	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>This app uses your location to provide location-based manufacturing and delivery features.</string>
-	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-	<string>This app uses your location to provide location-based manufacturing and delivery features even when running in the background.</string>
-	<key>NSCameraUsageDescription</key>
-	<string>This app requires camera access to scan barcodes and capture images for manufacturing orders.</string>
-	<key>NSMicrophoneUsageDescription</key>
-	<string>This app requires microphone access for audio features.</string>
+	<!-- Users enter their own Odoo server address, which may be plain http://
+	     (a LAN or test server). The app's own network calls go through dart:io
+	     sockets and are not subject to App Transport Security; this only lets
+	     the in-app web view (e.g. password reset) open such a server, as the
+	     Android build already does with usesCleartextTraffic. -->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoadsInWebContent</key>
+		<true/>
+	</dict>
 </dict>
 </plist>

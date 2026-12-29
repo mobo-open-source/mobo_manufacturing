@@ -103,6 +103,7 @@ class _VideoSplashScreenState extends State<VideoSplashScreen> {
     }
 
     final authModel = await _authController.checkLoginStatus();
+    if (!mounted) return;
     await _authController.handleAuthentication(context, authModel);
   }
 

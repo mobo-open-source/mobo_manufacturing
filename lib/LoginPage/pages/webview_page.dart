@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:hugeicons/hugeicons.dart';
 import 'dart:async';
+import '../../shared/utils/odoo_error.dart';
 
 /// Generic in-app browser screen using WebView.
 ///
@@ -79,7 +80,7 @@ class _WebViewPageState extends State<WebViewPage> {
           onWebResourceError: (WebResourceError error) {
             setState(() {
               isLoading = false;
-              _errorMessage = 'Failed to load page: ${error.description}';
+              _errorMessage = webPageErrorMessage(error.description);
             });
             _refreshCompleter?.completeError(error);
             _refreshCompleter = null;
@@ -103,7 +104,7 @@ class _WebViewPageState extends State<WebViewPage> {
   void _goBack() async {
     if (await _controller.canGoBack()) {
       _controller.goBack();
-    } else {
+    } else if (mounted) {
       Navigator.pop(context);
     }
   }
@@ -113,18 +114,6 @@ class _WebViewPageState extends State<WebViewPage> {
     if (await _controller.canGoForward()) {
       _controller.goForward();
     }
-  }
-
-  /// Intercepts system back button behavior.
-  ///
-  /// Navigates back inside WebView if history exists,
-  /// otherwise allows screen pop.
-  Future<bool> _handleWillPop() async {
-    if (await _controller.canGoBack()) {
-      _controller.goBack();
-      return false;
-    }
-    return true;
   }
 
   /// Builds WebView screen UI.
@@ -138,8 +127,11 @@ class _WebViewPageState extends State<WebViewPage> {
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    return WillPopScope(
-      onWillPop: _handleWillPop,
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _goBack();
+      },
       child: Scaffold(
         backgroundColor: isDark ? Colors.grey[900] : Colors.grey[50],
         appBar: AppBar(
@@ -154,7 +146,7 @@ class _WebViewPageState extends State<WebViewPage> {
               if (await _controller.canGoBack()) {
                 _controller.goBack();
               } else {
-                if (mounted) Navigator.pop(context);
+                if (context.mounted) Navigator.pop(context);
               }
             },
             icon: const Icon(HugeIcons.strokeRoundedArrowLeft01, size: 20),
@@ -234,9 +226,9 @@ class _WebViewPageState extends State<WebViewPage> {
               width: 80,
               height: 80,
               decoration: BoxDecoration(
-                color: Colors.red.withOpacity(0.1),
+                color: Colors.red.withValues(alpha: 0.1),
                 shape: BoxShape.circle,
-                border: Border.all(color: Colors.red.withOpacity(0.3)),
+                border: Border.all(color: Colors.red.withValues(alpha: 0.3)),
               ),
               child: const Icon(
                 HugeIcons.strokeRoundedAlertCircle,

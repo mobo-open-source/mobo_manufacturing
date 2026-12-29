@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'mo_table_card.dart';
 
 /// Builds a colored status chip for **stock move** states (component/raw material moves in a Manufacturing Order).
 ///
@@ -49,18 +50,5 @@ Widget buildMoveStatus(String? status, isDark) {
       statusColor = Colors.grey;
   }
 
-  return Container(
-    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-    decoration: BoxDecoration(
-      color: statusColor,
-      borderRadius: BorderRadius.circular(12),
-    ),
-    child: Text(
-      statusText,
-      style: TextStyle(
-        color: isDark ? Colors.white : Colors.black,
-        fontWeight: FontWeight.bold,
-      ),
-    ),
-  );
+  return buildStatusPill(statusText, statusColor, isDark);
 }

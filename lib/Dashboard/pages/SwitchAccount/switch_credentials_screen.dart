@@ -1,24 +1,27 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
-import 'package:flutter_background_service/flutter_background_service.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:hive_ce/hive.dart';
 import 'package:hugeicons/hugeicons.dart';
 import 'package:loading_animation_widget/loading_animation_widget.dart';
-import 'package:mobo_manufacturing_app/Dashboard/pages/SwitchAccount/server_url_screen.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../../LoginPage/models/session_model.dart';
 import '../../../LoginPage/pages/totp_page.dart';
 import '../../../LoginPage/services/app_install_check.dart';
+import '../../../LoginPage/services/odoo_server_database.dart';
 import '../../../LoginPage/services/storage_service.dart';
-import '../../../core/company/services/connectivity_service.dart';
+import '../../../LoginPage/widgets/login_layout.dart';
 import '../../../core/company/session/company_session_manager.dart';
+import '../../../core/navigation/flow_navigation.dart';
+import '../../../core/network/odoo_user_agent_client.dart';
 import '../../../core/providers/motion_provider.dart';
 import '../../../core/security/secure_storage_service.dart';
-import '../../../globals.dart';
+import '../../../core/session/previous_account.dart';
+import '../../../shared/utils/database_expiry.dart';
+import '../../../shared/widgets/access_denied_dialog.dart';
+import '../../../shared/widgets/module_missing_dialog.dart';
 import '../../services/app_bootstrapper.dart';
 import '../dashboard_mo.dart';
 
@@ -41,6 +44,11 @@ class SwitchCredentialsScreen extends StatefulWidget {
   final String urlInput;
   final SessionModel session;
 
+  /// Whether the server hides its database list (`list_db = False`) but picks
+  /// its own database; [database] is then empty and the name is learned at
+  /// sign-in.
+  final bool serverPicksDatabase;
+
   const SwitchCredentialsScreen({
     super.key,
     required this.serverUrl,
@@ -48,6 +56,7 @@ class SwitchCredentialsScreen extends StatefulWidget {
     required this.protocol,
     required this.urlInput,
     required this.session,
+    this.serverPicksDatabase = false,
   });
 
   @override
@@ -62,28 +71,22 @@ class _SwitchCredentialsScreenState extends State<SwitchCredentialsScreen> {
   bool _isLoading = false;
   bool _isPasswordVisible = false;
   String? _errorMessage;
-  String? _previousUrl;
-  String? _previousDatabase;
-  String? _previousSessionId;
-  bool _hadPreviousSession = false;
 
-  @override
-  void initState() {
-    super.initState();
-    _loadPreviousSessionData();
-  }
+  /// The account that was signed in when this attempt started — what gets put
+  /// back if the new account is refused. Captured when the credentials are
+  /// submitted, because that is the last moment the stored session is still
+  /// the previous account's.
+  PreviousAccount? _previous;
 
-  Future<void> _loadPreviousSessionData() async {
-    final prefs = await SharedPreferences.getInstance();
-
-    if (widget.session != null &&
-        widget.session.sessionId != null &&
-        widget.session.sessionId!.isNotEmpty) {
-      _hadPreviousSession = true;
-      _previousUrl = prefs.getString('url');
-      _previousDatabase = prefs.getString('database');
-      _previousSessionId = widget.session.sessionId;
-    }
+  /// Abandons the Add Account flow and returns to the Configuration screen it
+  /// was opened from (Configuration → server address → this screen).
+  ///
+  /// Neither a server without the Manufacturing module nor an account the app
+  /// refuses can be completed from here, and leaving the user on this form
+  /// only invites them to retry something that cannot succeed.
+  void _returnToConfiguration() {
+    if (!mounted) return;
+    popFlowScreens(context, 2);
   }
 
   /// Saves the server + credentials to history (most recent first, max 10 entries)
@@ -127,6 +130,9 @@ class _SwitchCredentialsScreenState extends State<SwitchCredentialsScreen> {
 
   /// Attempts to log in, save session/account, check modules, and navigate accordingly.
   Future<void> _addAccount() async {
+    // A tap that lands before the button has rebuilt as disabled must not
+    // start a second login.
+    if (_isLoading) return;
     if (!_formKey.currentState!.validate()) return;
 
     setState(() {
@@ -148,12 +154,33 @@ class _SwitchCredentialsScreenState extends State<SwitchCredentialsScreen> {
       }
       final url = '$finalProtocol$finalUrl';
 
+      // The account to put back if this one is refused. Taken now, because the
+      // login below overwrites the stored session.
+      _previous = await PreviousAccount.capture(fallback: widget.session);
+
+      // Empty when the server picks its own database (its list is hidden):
+      // its login page tells which one it is. That login-form session is kept
+      // as the app's sign-in, so the account shows once in Odoo's Devices
+      // list.
+      final signedIn = widget.serverPicksDatabase && widget.database.isEmpty
+          ? await withOdooUserAgentClient(
+              (client) => OdooServerDatabase.signInOnServerDatabase(
+                serverUrl: url,
+                login: _usernameController.text.trim(),
+                password: _passwordController.text.trim(),
+                client: client,
+              ),
+            )
+          : null;
+      final database = signedIn?.database ?? widget.database;
+
       // Perform login
       final success = await CompanySessionManager.loginAndSaveSession(
         serverUrl: url,
-        database: widget.database,
+        database: database,
         userLogin: _usernameController.text.trim(),
         password: _passwordController.text.trim(),
+        existingSessionId: signedIn?.sessionId,
       );
 
       if (!success) throw Exception("Authentication failed.");
@@ -174,8 +201,10 @@ class _SwitchCredentialsScreenState extends State<SwitchCredentialsScreen> {
         'companyId': session?.companyId,
         'companyName': session?.companyName,
         'isSystem': session?.isSystem,
+        'version': session?.version,
+        'allowedCompanyIds': session?.allowedCompanyIds,
         'url': url,
-        'database': widget.database,
+        'database': database,
         'image': '',
       });
 
@@ -187,14 +216,15 @@ class _SwitchCredentialsScreenState extends State<SwitchCredentialsScreen> {
       await _saveUrlHistoryWithProtocol(
         widget.protocol,
         finalUrl,
-        widget.database,
+        database,
         _usernameController.text.trim(),
       );
 
-      if (context.mounted) {
+      if (mounted) {
         // Check required modules
         final checker = AppInstallCheck();
         final isInstalled = await checker.checkRequiredModules();
+        if (!mounted) return;
 
         final motionProvider = Provider.of<MotionProvider>(
           context,
@@ -202,67 +232,41 @@ class _SwitchCredentialsScreenState extends State<SwitchCredentialsScreen> {
         );
         if (!isInstalled) {
           await prefs.remove('lastUsername');
-          await storageService.removeAccount(
-            userLogin: session?.userLogin ?? '',
-            userName: session?.userName ?? '',
-            userId: session?.userId ?? 0,
-            url: url,
-            database: widget.database,
-          );
 
-          await SecureStorageService().deletePassword(
-            url: url,
-            database: widget.database,
-            username: session?.userLogin ?? '',
-          );
-          if (_hadPreviousSession &&
-              _previousUrl != null &&
-              _previousDatabase != null) {
-            await prefs.setString('url', _previousUrl!);
-            await prefs.setString('database', _previousDatabase!);
-            await prefs.setString('selectedDatabase', _previousDatabase!);
-            await prefs.setString('sessionId', _previousSessionId!);
-            await prefs.setString('userName', widget.session.userName!);
-            await prefs.setString('userLogin', widget.session.userLogin!);
-            await prefs.setInt('userId', widget.session.userId!);
-            await prefs.setString(
-                'serverVersion', widget.session.serverVersion!);
-            await prefs.setString('userLang', widget.session.userLang!);
-            await prefs.setInt('partnerId', widget.session.partnerId!);
-            await prefs.setString('userTimezone', widget.session.userTimezone!);
-            await prefs.setInt('companyId', widget.session.companyId!);
-            await prefs.setString('company_name', widget.session.companyName!);
-            await prefs.setBool('isSystem', widget.session.isSystem);
-            await prefs.setInt('version', widget.session.version!);
-            await prefs.setStringList(
-              'allowed_company_ids',
-              widget.session.allowedCompanyIds
-                  .map((e) => e.toString())
-                  .toList(),
+          // Refused: forget the new account and sign the previous one back in,
+          // so the Configuration screen the user returns to is still theirs.
+          final previous = _previous;
+          if (previous != null) {
+            await previous.restore(addedUrl: url, addedDatabase: database);
+          } else {
+            await storageService.removeAccountByIdentity(
+              url: url,
+              database: database,
+              userLogin: session?.userLogin ?? '',
             );
-
-            await CompanySessionManager.clearSessionCache();
-            await CompanySessionManager.forceRefreshFromPrefs();
-            ConnectivityService.instance.setCurrentServerUrl(_previousUrl!);
-
-            Navigator.push(
-              context,
-              MaterialPageRoute(
-                builder: (context) => ServerUrlScreen(
-                    serverUrl: _previousUrl!,
-                    database: _previousDatabase!,
-                    session: widget.session
-                ),
-              ),
+            await SecureStorageService().deletePassword(
+              url: url,
+              database: database,
+              username: session?.userLogin ?? '',
             );
-            if (context.mounted) {
-              showModuleMissingDialog(context);
-            }
-            return;
           }
+
+          if (!mounted) return;
+          await showModuleMissingDialog(
+            context,
+            actionLabel: 'Back to Configuration',
+            onClose: _returnToConfiguration,
+          );
+          return;
         } else {
-          // Success path: bootstrap and go to dashboard
-          AppBootstrapper.reloadAppBlocs(context);
+          // Success path: this login replaced the active session, so drop the
+          // previous account's loaded state and company context before loading
+          // the new one — the blocs and providers sit above the navigator and
+          // survive the navigation below.
+          AppBootstrapper.resetAppState(context);
+          await AppBootstrapper.reloadAppBlocs(context);
+          if (!mounted) return;
+
           Navigator.of(context).pushAndRemoveUntil(
             PageRouteBuilder(
               pageBuilder: (context, animation, secondaryAnimation) =>
@@ -284,25 +288,75 @@ class _SwitchCredentialsScreenState extends State<SwitchCredentialsScreen> {
         }
       }
     } catch (e) {
+      // Matched on the type, ahead of every text check below: the message
+      // contains "database", which the classifiers would read as a wrong one.
+      // Authentication throws before the new session is persisted, so the
+      // previous account is still active — there is nothing to roll back. Back
+      // to the server screen, which shows why.
+      if (e is DatabaseExpiredException) {
+        if (mounted) {
+          Navigator.of(context).pop(DatabaseExpiredException.message);
+        }
+        return;
+      }
+
       final errorStr = e.toString().toLowerCase();
 
+      // Authentication throws before the new session is persisted, so in both
+      // cases below the previous account is still the active one — there is
+      // nothing to roll back, only a way out of the flow to offer.
+      if (errorStr.contains('module not installed')) {
+        if (mounted) {
+          await showModuleMissingDialog(
+            context,
+            actionLabel: 'Back to Configuration',
+            onClose: _returnToConfiguration,
+          );
+        }
+        return;
+      }
+
+      if (isAccessDeniedError(e)) {
+        if (mounted) {
+          await showAccessDeniedDialog(
+            context,
+            isPortalUser: isPortalUserAccessError(e),
+            actionLabel: 'Back to Configuration',
+            onClose: _returnToConfiguration,
+          );
+        }
+        return;
+      }
+
       // Handle 2FA requirement
-      if (errorStr.contains('two factor') ||
+      if (e is ServerDatabaseTwoFactorRequired ||
+          errorStr.contains('two factor') ||
           errorStr.contains('2fa') ||
           errorStr.contains('null')) {
-        if (context.mounted) {
-          Navigator.push(
+        if (mounted) {
+          Navigator.push<TotpRejection>(
             context,
-            MaterialPageRoute(
+            MaterialPageRoute<TotpRejection>(
               builder: (_) => TotpPage(
                 protocol: widget.protocol,
                 serverUrl: widget.serverUrl,
                 database: widget.database,
                 username: _usernameController.text.trim(),
                 password: _passwordController.text.trim(),
+                // Lets the code screen put the previous account back and
+                // return to Configuration if this one is refused, instead of
+                // treating it as a fresh sign-in.
+                isAddingAccount: true,
+                previousAccount: _previous,
               ),
             ),
-          );
+          ).then((rejection) {
+            // The code screen found the database expired: same way out as a
+            // password sign-in, back to the server screen.
+            if (rejection == TotpRejection.databaseExpired && mounted) {
+              Navigator.of(context).pop(DatabaseExpiredException.message);
+            }
+          });
         }
         return;
       }
@@ -312,84 +366,8 @@ class _SwitchCredentialsScreenState extends State<SwitchCredentialsScreen> {
     }
   }
 
-  void showModuleMissingDialog(BuildContext context) {
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => AlertDialog(
-        backgroundColor: Colors.white,
-        surfaceTintColor: Colors.white,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-        titlePadding: const EdgeInsets.fromLTRB(24, 32, 24, 0),
-        contentPadding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
-        actionsPadding: const EdgeInsets.fromLTRB(24, 0, 24, 32),
-        title: Row(
-          children: [
-            const HugeIcon(
-              icon: HugeIcons.strokeRoundedAlertCircle,
-              color: AppStyle.primaryColor,
-              size: 24,
-            ),
-            const SizedBox(width: 12),
-            Text(
-              'Module Missing',
-              style: GoogleFonts.manrope(
-                fontWeight: FontWeight.bold,
-                fontSize: 20,
-                color: Colors.black,
-              ),
-            ),
-          ],
-        ),
-        content: Text(
-          'The required "Manufacturing" module is not installed. Please contact your administrator to enable it.',
-          style: GoogleFonts.manrope(
-            fontSize: 15,
-            color: Colors.black87,
-            height: 1.5,
-          ),
-        ),
-        actions: [
-          SizedBox(
-            width: double.infinity,
-            child: ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppStyle.primaryColor,
-                foregroundColor: Colors.white,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(14),
-                ),
-                padding: const EdgeInsets.symmetric(vertical: 14),
-                elevation: 0,
-              ),
-              onPressed: () {
-                Navigator.of(context).pop();
-              },
-              child: Text(
-                'Back to Add Account',
-                style: GoogleFonts.manrope(
-                  fontWeight: FontWeight.bold,
-                  fontSize: 15,
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> stopBackgroundService() async {
-    final service = FlutterBackgroundService();
-    final isRunning = await service.isRunning();
-
-    if (isRunning) {
-      service.invoke('stopService');
-      await Future.delayed(const Duration(seconds: 1));
-    } else {}
-  }
-
   String _mapError(dynamic error) {
+    if (error is ServerDatabaseSignInException) return error.message;
     final errorStr = error.toString().toLowerCase();
     if (errorStr.contains('accessdenied') ||
         errorStr.contains('wrong login/password') ||
@@ -427,260 +405,98 @@ class _SwitchCredentialsScreenState extends State<SwitchCredentialsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-
-    return Scaffold(
-      body: Stack(
-        children: [
-          Positioned.fill(
-            child: Container(
-              decoration: BoxDecoration(
-                color: isDark ? Colors.grey[950] : Colors.grey[50],
-                image: DecorationImage(
-                  image: const AssetImage("assets/background.png"),
-                  fit: BoxFit.cover,
-                  colorFilter: ColorFilter.mode(
-                    isDark
-                        ? Colors.black.withOpacity(1)
-                        : Colors.white.withOpacity(1),
-                    BlendMode.dstATop,
+    return LoginLayout(
+      title: 'Add Account',
+      subtitle: 'Enter your credentials to continue',
+      backButton: Positioned(
+        top: MediaQuery.of(context).padding.top + 8,
+        left: 16,
+        child: IconButton(
+          tooltip: 'Back',
+          icon: Icon(
+            HugeIcons.strokeRoundedArrowLeft01,
+            color: _isLoading ? Colors.white54 : Colors.white,
+            size: 24,
+          ),
+          onPressed: _isLoading ? null : () => Navigator.of(context).pop(),
+        ),
+      ),
+      child: Form(
+        key: _formKey,
+        child: AutofillGroup(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              LoginTextField(
+                controller: _usernameController,
+                hint: 'Email / Username',
+                prefixIcon: HugeIcons.strokeRoundedMail01,
+                keyboardType: TextInputType.emailAddress,
+                enabled: !_isLoading,
+                autofillHints: const [
+                  AutofillHints.username,
+                  AutofillHints.email,
+                ],
+                validator: (value) {
+                  if (value == null || value.isEmpty) {
+                    return 'Username is required';
+                  }
+                  return null;
+                },
+              ),
+              const SizedBox(height: 16),
+              LoginTextField(
+                controller: _passwordController,
+                hint: 'Password',
+                prefixIcon: HugeIcons.strokeRoundedLockPassword,
+                obscureText: !_isPasswordVisible,
+                enabled: !_isLoading,
+                autofillHints: const [AutofillHints.password],
+                validator: (value) {
+                  if (value == null || value.isEmpty) {
+                    return 'Password is required';
+                  }
+                  return null;
+                },
+                suffixIcon: IconButton(
+                  icon: Icon(
+                    _isPasswordVisible
+                        ? HugeIcons.strokeRoundedViewOff
+                        : HugeIcons.strokeRoundedView,
+                    size: 20,
+                    color: Colors.black54,
                   ),
+                  onPressed: () =>
+                      setState(() => _isPasswordVisible = !_isPasswordVisible),
                 ),
               ),
-              child: SafeArea(
-                child: Column(
+              const SizedBox(height: 16),
+              LoginErrorDisplay(error: _errorMessage),
+              LoginButton(
+                text: 'Add Account',
+                isLoading: _isLoading,
+                loadingWidget: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    Stack(
-                      children: [
-                        Positioned(
-                          top: 0,
-                          left: 0,
-                          child: SafeArea(
-                            bottom: false,
-                            child: Material(
-                              color: Colors.transparent,
-                              child: InkWell(
-                                onTap: _isLoading
-                                    ? null
-                                    : () => Navigator.of(context).pop(),
-                                borderRadius: BorderRadius.circular(32),
-                                child: Container(
-                                  height: 64,
-                                  width: 64,
-                                  alignment: Alignment.center,
-                                  child: Icon(
-                                    HugeIcons.strokeRoundedArrowLeft01,
-                                    color: _isLoading
-                                        ? Colors.white54
-                                        : Colors.white,
-                                    size: 24,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-
-                        SafeArea(
-                          child: Padding(
-                            padding: const EdgeInsets.only(top: 40),
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Image.asset(
-                                  'assets/manufacturing-icon.png',
-                                  fit: BoxFit.fitWidth,
-                                  height: 30,
-                                  width: 30,
-                                  errorBuilder: (context, error, stackTrace) {
-                                    return const Icon(
-                                      Icons.precision_manufacturing,
-                                      color: Color(0xFFC03355),
-                                      size: 20,
-                                    );
-                                  },
-                                ),
-                                const SizedBox(width: 10),
-                                const Text(
-                                  'mobo manufacturing',
-                                  style: TextStyle(
-                                    fontFamily: 'Yaro',
-                                    fontWeight: FontWeight.w400,
-                                    color: Colors.white,
-                                    fontSize: 24,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ],
+                    Text(
+                      'Adding Account',
+                      style: GoogleFonts.manrope(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.white,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    LoadingAnimationWidget.staggeredDotsWave(
+                      color: Colors.white,
+                      size: 28,
                     ),
                   ],
                 ),
+                onPressed: _addAccount,
               ),
-            ),
+            ],
           ),
-          Padding(
-            padding: const EdgeInsets.all(24.0),
-            child: SafeArea(
-              child: Center(
-                child: SingleChildScrollView(
-                  padding: const EdgeInsets.symmetric(horizontal: 24.0),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.center,
-                    children: [
-                      const SizedBox(height: 20),
-                      const SizedBox(height: 45),
-                      Align(
-                        alignment: Alignment.center,
-                        child: Text(
-                          "Add Account",
-                          style: GoogleFonts.montserrat(
-                            fontWeight: FontWeight.w600,
-                            color: Colors.white,
-                            fontSize: 25,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        'Enter your credentials to continue',
-                        style: GoogleFonts.manrope(
-                          color: Colors.white70,
-                          fontSize: 14,
-                        ),
-                      ),
-                      const SizedBox(height: 30),
-                      Form(
-                        key: _formKey,
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            _buildInputField(
-                              controller: _usernameController,
-                              label: "Username",
-                              icon: HugeIcons.strokeRoundedUser03,
-                            ),
-                            const SizedBox(height: 20),
-                            _buildInputField(
-                              controller: _passwordController,
-                              label: "Password",
-                              obscure: true,
-                              isPasswordField: true,
-                              icon: HugeIcons.strokeRoundedSquareLockPassword,
-                            ),
-                          ],
-                        ),
-                      ),
-                      if (_errorMessage != null)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 8.0),
-                          child: Text(
-                            _errorMessage!,
-                            style: const TextStyle(color: Colors.white),
-                          ),
-                        ),
-                      const SizedBox(height: 30),
-                      SizedBox(
-                        width: double.infinity,
-                        height: 48,
-                        child: ElevatedButton(
-                          onPressed: _isLoading ? null : _addAccount,
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: Colors.black,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(8),
-                            ),
-                            elevation: 0,
-                          ),
-                          child: _isLoading
-                              ? Row(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  children: [
-                                    Text(
-                                      'Adding',
-                                      style: TextStyle(
-                                        fontSize: 14,
-                                        fontWeight: FontWeight.w600,
-                                        color: Colors.white,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 12),
-                                    LoadingAnimationWidget.staggeredDotsWave(
-                                      color: Colors.white,
-                                      size: 28,
-                                    ),
-                                  ],
-                                )
-                              : const Text(
-                                  'Add Account',
-                                  style: TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 16,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                        ),
-                      ),
-                      const SizedBox(height: 16),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildInputField({
-    required TextEditingController controller,
-    required String label,
-    bool obscure = false,
-    IconData? icon,
-    bool isPasswordField = false,
-  }) {
-    return TextFormField(
-      controller: controller,
-      obscureText: isPasswordField ? !_isPasswordVisible : obscure,
-      validator: (value) {
-        if (value == null || value.isEmpty) return '$label is required';
-        return null;
-      },
-      style: const TextStyle(color: Colors.black),
-      decoration: InputDecoration(
-        hintText: label,
-        hintStyle: TextStyle(
-          fontSize: 14,
-          fontWeight: FontWeight.w400,
-          color: Colors.black.withOpacity(0.4),
-        ),
-        prefixIcon: icon != null ? Icon(icon, color: Colors.black26) : null,
-        suffixIcon: isPasswordField
-            ? IconButton(
-                icon: Icon(
-                  _isPasswordVisible ? Icons.visibility : Icons.visibility_off,
-                  color: _isPasswordVisible ? Colors.black26 : Colors.black54,
-                ),
-                onPressed: () =>
-                    setState(() => _isPasswordVisible = !_isPasswordVisible),
-              )
-            : null,
-        filled: true,
-        fillColor: Colors.grey.shade100,
-        contentPadding: const EdgeInsets.symmetric(
-          horizontal: 16,
-          vertical: 14,
-        ),
-        border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(12),
-          borderSide: BorderSide.none,
-        ),
-        errorStyle: const TextStyle(
-          color: Colors.white,
-          fontWeight: FontWeight.bold,
         ),
       ),
     );

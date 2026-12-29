@@ -2,15 +2,57 @@ import 'package:flutter/material.dart';
 import 'package:hugeicons/hugeicons.dart';
 import 'package:intl/intl.dart';
 
+import '../../../../BoM/widgets/bom_state_view.dart';
+import '../../../../shared/widgets/mobo/mobo_list_card.dart';
+import '../../../../shared/widgets/mobo/mobo_loader.dart';
+import '../../../../shared/widgets/mobo/mobo_theme.dart';
+import '../../../../shared/widgets/no_results_empty_state.dart';
+import '../../../../shared/widgets/safe_scaffold.dart';
+import '../../../widgets/mo_page_error.dart';
+import '../bloc/mo_form/mo_form_state.dart';
+
+/// The scrap orders of a manufacturing order.
 class ScrapPage extends StatelessWidget {
   final List<dynamic> scrapProduct;
 
-  const ScrapPage({super.key, required this.scrapProduct});
+  /// Why the scrap orders could not be loaded, or null when they were. Shown
+  /// with a Retry button in place of "No scrap orders found"; a list loaded
+  /// before stays, with a notice above it.
+  final String? loadError;
+
+  /// Loads them again.
+  final VoidCallback? onRetry;
+
+  /// They are being loaded again.
+  final bool isLoading;
+
+  const ScrapPage({
+    super.key,
+    required this.scrapProduct,
+    this.loadError,
+    this.onRetry,
+    this.isLoading = false,
+  });
+
+  /// Reads a many2one cell (`[id, display_name]`) as text.
+  static String _displayName(dynamic value) {
+    if (value is List && value.length > 1) {
+      return value[1]?.toString() ?? 'N/A';
+    }
+    return 'N/A';
+  }
 
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    return Scaffold(
+
+    // The Lot/Serial column is only relevant when tracked products were
+    // scrapped, so it is hidden entirely otherwise.
+    final hasLots = scrapProduct.any(
+      (item) => item['lot_id'] is List && (item['lot_id'] as List).length > 1,
+    );
+
+    return SafeScaffold(
       backgroundColor: isDark ? Colors.grey[900] : Colors.grey[50],
       appBar: AppBar(
         elevation: 0,
@@ -35,157 +77,98 @@ class ScrapPage extends StatelessWidget {
         ),
         automaticallyImplyLeading: false,
       ),
-      body: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Expanded(
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: DataTable(
-                  columns: [
-                    DataColumn(
-                      label: Text(
-                        'Reference',
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: isDark ? Colors.white : Colors.black,
-                        ),
-                      ),
-                    ),
-                    DataColumn(
-                      label: Text(
-                        'Date',
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: isDark ? Colors.white : Colors.black,
-                        ),
-                      ),
-                    ),
-                    DataColumn(
-                      label: Text(
-                        'Product',
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: isDark ? Colors.white : Colors.black,
-                        ),
-                      ),
-                    ),
-                    DataColumn(
-                      label: Text(
-                        'Quantity',
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: isDark ? Colors.white : Colors.black,
-                        ),
-                      ),
-                    ),
-                    DataColumn(
-                      label: Text(
-                        'Company',
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: isDark ? Colors.white : Colors.black,
-                        ),
-                      ),
-                    ),
-                    DataColumn(
-                      label: Text(
-                        'Status',
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: isDark ? Colors.white : Colors.black,
-                        ),
-                      ),
-                    ),
-                  ],
-                  rows: scrapProduct.map((item) {
-                    String formattedDate;
-                    final rawDate = item['date_done'];
+      body: _buildBody(hasLots),
+    );
+  }
 
-                    if (rawDate != null &&
-                        rawDate.toString().isNotEmpty &&
-                        rawDate != false) {
-                      try {
-                        final rawDateString = rawDate.toString();
-                        if (RegExp(
-                          r'^\d{4}-\d{2}-\d{2}',
-                        ).hasMatch(rawDateString)) {
-                          DateTime parsedDate = DateTime.parse(
-                            "${rawDateString}Z",
-                          ).toLocal();
-                          formattedDate = DateFormat(
-                            'MM/dd/yyyy HH:mm:ss',
-                          ).format(parsedDate);
-                        } else {
-                          formattedDate = 'N/A';
-                        }
-                      } catch (e) {
-                        formattedDate = 'N/A';
-                      }
-                    } else {
-                      formattedDate = 'N/A';
-                    }
-
-                    return DataRow(
-                      cells: [
-                        DataCell(Text(item['name']?.toString() ?? 'N/A')),
-                        DataCell(Text(formattedDate)),
-                        DataCell(
-                          Text(
-                            item['product_id'] is List
-                                ? (item['product_id'][1]?.toString() ?? 'N/A')
-                                : 'N/A',
-                          ),
-                        ),
-                        DataCell(Text(item['scrap_qty']?.toString() ?? 'N/A')),
-                        DataCell(
-                          Text(
-                            item['company_id'] is List
-                                ? (item['company_id'][1]?.toString() ?? 'N/A')
-                                : 'N/A',
-                          ),
-                        ),
-                        DataCell(
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 4,
-                            ),
-                            decoration: BoxDecoration(
-                              color: (item['state'] == 'done')
-                                  ? Colors.green.withOpacity(0.2)
-                                  : (item['state'] == 'draft')
-                                  ? Colors.orange.withOpacity(0.2)
-                                  : Colors.grey.withOpacity(0.2),
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                            child: Text(
-                              (item['state'] == 'done')
-                                  ? 'Done'
-                                  : (item['state'] == 'draft')
-                                  ? 'Draft'
-                                  : item['state']?.toString() ?? 'N/A',
-                              style: TextStyle(
-                                color: (item['state'] == 'done')
-                                    ? Colors.green
-                                    : (item['state'] == 'draft')
-                                    ? Colors.orange
-                                    : Colors.black,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    );
-                  }).toList(),
-                ),
-              ),
-            ),
-          ],
+  Widget _buildBody(bool hasLots) {
+    final error = loadError;
+    if (scrapProduct.isEmpty) {
+      if (error == null) {
+        return const NoResultsEmptyState(emptyTitle: 'No scrap orders found');
+      }
+      if (isLoading) return const Center(child: MoboLoader());
+      return BomStateView.error(
+        title: MoFormSection.scraps.loadFailedTitle,
+        message: error,
+        onAction: onRetry ?? () {},
+      );
+    }
+    return Column(
+      children: [
+        if (error != null)
+          MoOutOfDateNotice(onRetry: isLoading ? null : onRetry),
+        Expanded(
+          child: ListView.builder(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+            itemCount: scrapProduct.length,
+            itemBuilder: (context, index) =>
+                _ScrapCard(item: scrapProduct[index], showLot: hasLots),
+          ),
         ),
+      ],
+    );
+  }
+}
+
+/// One scrap order, as a card of mobo CRM's lists: reference and status, the
+/// product, its lot, quantity and company, then the date it was scrapped.
+class _ScrapCard extends StatelessWidget {
+  final dynamic item;
+
+  /// Whether the lot line is shown; only when tracked products were scrapped.
+  final bool showLot;
+
+  const _ScrapCard({required this.item, required this.showLot});
+
+  /// Odoo's `date_done` (UTC, no zone) in local time, or `N/A`.
+  static String _date(dynamic raw) {
+    if (raw == null || raw == false) return 'N/A';
+    final text = raw.toString();
+    if (!RegExp(r'^\d{4}-\d{2}-\d{2}').hasMatch(text)) return 'N/A';
+    try {
+      return DateFormat(
+        'MM/dd/yyyy HH:mm:ss',
+      ).format(DateTime.parse('${text}Z').toLocal());
+    } catch (_) {
+      return 'N/A';
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final state = item['state']?.toString();
+    final label = state == 'done'
+        ? 'Done'
+        : state == 'draft'
+        ? 'Draft'
+        : state ?? 'N/A';
+    final color = state == 'done'
+        ? StatusColors.green
+        : state == 'draft'
+        ? StatusColors.orange
+        : StatusColors.grey;
+    final lot = ScrapPage._displayName(item['lot_id']);
+
+    return MoboListCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          MoboListCardHeader(
+            title: item['name']?.toString() ?? 'N/A',
+            badges: [StatusColors.buildStatusBadge(label, color)],
+          ),
+          MoboListCardLine(
+            'Product: ${ScrapPage._displayName(item['product_id'])}',
+            top: 8,
+          ),
+          if (showLot && lot != 'N/A') MoboListCardLine('Lot/Serial: $lot'),
+          MoboListCardLine(
+            'Quantity: ${item['scrap_qty']?.toString() ?? 'N/A'}',
+          ),
+          MoboListCardLine(ScrapPage._displayName(item['company_id'])),
+          MoboListCardFooter(label: 'Date', value: _date(item['date_done'])),
+        ],
       ),
     );
   }

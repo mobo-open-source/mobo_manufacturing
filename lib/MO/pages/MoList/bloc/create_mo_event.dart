@@ -8,9 +8,6 @@ abstract class CreateMOEvent extends Equatable {
   List<Object> get props => [];
 }
 
-/// Event to trigger loading of initial data needed for MO creation screen/form
-class LoadCreateMOData extends CreateMOEvent {}
-
 /// Event to submit and create a new Manufacturing Order
 class CreateManufacturingOrder extends CreateMOEvent {
   final Map<String, dynamic> moData;

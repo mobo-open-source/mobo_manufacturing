@@ -43,12 +43,12 @@ class ButtonsWidget extends StatelessWidget {
             borderRadius: BorderRadius.circular(20),
             boxShadow: [
               BoxShadow(
-                color: Colors.black.withOpacity(0.08),
+                color: Colors.black.withValues(alpha: 0.08),
                 blurRadius: 20,
                 offset: const Offset(0, 8),
               ),
               BoxShadow(
-                color: Colors.black.withOpacity(0.04),
+                color: Colors.black.withValues(alpha: 0.04),
                 blurRadius: 10,
                 offset: const Offset(0, 4),
               ),
@@ -105,7 +105,9 @@ class ButtonsWidget extends StatelessWidget {
                         backgroundColor: AppStyle.primaryColor,
                         foregroundColor: Colors.white,
                         elevation: 2,
-                        shadowColor: AppStyle.primaryColor.withOpacity(0.3),
+                        shadowColor: AppStyle.primaryColor.withValues(
+                          alpha: 0.3,
+                        ),
                         padding: const EdgeInsets.symmetric(
                           horizontal: 20,
                           vertical: 12,
@@ -130,13 +132,9 @@ class ButtonsWidget extends StatelessWidget {
                         ),
                       ),
                       style: OutlinedButton.styleFrom(
-                        foregroundColor: isDark
-                            ? Colors.white
-                            : AppStyle.primaryColor,
+                        foregroundColor: AppStyle.primaryColor,
                         side: BorderSide(
-                          color: isDark
-                              ? Colors.white60
-                              : AppStyle.primaryColor,
+                          color: AppStyle.primaryColor,
                           width: 1.5,
                         ),
                         padding: const EdgeInsets.symmetric(
@@ -173,7 +171,7 @@ class ButtonsWidget extends StatelessWidget {
                           backgroundColor: Colors.green,
                           foregroundColor: Colors.white,
                           elevation: 2,
-                          shadowColor: Colors.green.withOpacity(0.3),
+                          shadowColor: Colors.green.withValues(alpha: 0.3),
                           padding: const EdgeInsets.symmetric(
                             horizontal: 20,
                             vertical: 12,
@@ -233,7 +231,7 @@ class ButtonsWidget extends StatelessWidget {
                           backgroundColor: Colors.orange,
                           foregroundColor: Colors.white,
                           elevation: 2,
-                          shadowColor: Colors.orange.withOpacity(0.3),
+                          shadowColor: Colors.orange.withValues(alpha: 0.3),
                           padding: const EdgeInsets.symmetric(
                             horizontal: 20,
                             vertical: 12,
@@ -252,17 +250,22 @@ class ButtonsWidget extends StatelessWidget {
                           context: context,
                           builder: (context) => ScrapProductsDialog(
                             productScrap: state.productScrap,
-                            isDraft: isDraft,
-                            onScrap: (productId, quantity, replenishQty) {
-                              moFormBloc.add(
-                                ScrapMo({
-                                  'product_id': productId,
-                                  'scrap_qty': quantity,
-                                  'should_replenish': replenishQty,
-                                  'production_id': moItem[0]['id'],
-                                }),
-                              );
-                            },
+                            onScrap:
+                                (
+                                  productId,
+                                  quantity,
+                                  replenishQty,
+                                  lotId,
+                                ) => moFormBloc.addAndWait(
+                                  ScrapMo({
+                                    'product_id': productId,
+                                    'scrap_qty': quantity,
+                                    'should_replenish': replenishQty,
+                                    'production_id': moItem[0]['id'],
+                                    // Odoo requires lot_id for tracked products.
+                                    if (lotId != null) 'lot_id': lotId,
+                                  }),
+                                ),
                           ),
                         );
                       },

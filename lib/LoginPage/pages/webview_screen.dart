@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:hugeicons/hugeicons.dart';
 import 'dart:async';
+import '../../shared/utils/odoo_error.dart';
 
 /// Generic in-app browser screen using WebView.
 ///
@@ -12,11 +13,7 @@ class WebViewScreen extends StatefulWidget {
   final String url;
   final String title;
 
-  const WebViewScreen({
-    super.key,
-    required this.url,
-    required this.title,
-  });
+  const WebViewScreen({super.key, required this.url, required this.title});
 
   @override
   State<WebViewScreen> createState() => _WebViewScreenState();
@@ -79,7 +76,7 @@ class _WebViewScreenState extends State<WebViewScreen> {
           onWebResourceError: (WebResourceError error) {
             setState(() {
               isLoading = false;
-              _errorMessage = 'Failed to load page: ${error.description}';
+              _errorMessage = webPageErrorMessage(error.description);
             });
             _refreshCompleter?.completeError(error);
             _refreshCompleter = null;
@@ -103,7 +100,7 @@ class _WebViewScreenState extends State<WebViewScreen> {
   void _goBack() async {
     if (await _controller.canGoBack()) {
       _controller.goBack();
-    } else {
+    } else if (mounted) {
       Navigator.pop(context);
     }
   }
@@ -113,18 +110,6 @@ class _WebViewScreenState extends State<WebViewScreen> {
     if (await _controller.canGoForward()) {
       _controller.goForward();
     }
-  }
-
-  /// Handles system back button behavior.
-  ///
-  /// Navigates back inside WebView if possible,
-  /// otherwise allows screen pop.
-  Future<bool> _handleWillPop() async {
-    if (await _controller.canGoBack()) {
-      _controller.goBack();
-      return false;
-    }
-    return true;
   }
 
   /// Builds WebView screen layout.
@@ -139,30 +124,33 @@ class _WebViewScreenState extends State<WebViewScreen> {
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
-    return WillPopScope(
-      onWillPop: _handleWillPop,
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _goBack();
+      },
       child: Scaffold(
         backgroundColor: isDark ? Colors.grey[900] : Colors.grey[50],
         appBar: AppBar(
           backgroundColor: isDark ? Colors.grey[850] : Colors.white,
           foregroundColor: isDark ? Colors.white : Colors.black,
           elevation: 0,
-          systemOverlayStyle: isDark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark,
+          systemOverlayStyle: isDark
+              ? SystemUiOverlayStyle.light
+              : SystemUiOverlayStyle.dark,
           leading: IconButton(
             onPressed: () async {
               if (await _controller.canGoBack()) {
                 _controller.goBack();
               } else {
-                if (mounted) Navigator.pop(context);
+                if (context.mounted) Navigator.pop(context);
               }
             },
             icon: const Icon(HugeIcons.strokeRoundedArrowLeft01, size: 20),
           ),
           title: Text(
             widget.title,
-            style: TextStyle(fontSize: 16,
-              fontWeight: FontWeight.w600,
-            ),
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
           ),
           actions: [
             IconButton(
@@ -177,40 +165,43 @@ class _WebViewScreenState extends State<WebViewScreen> {
             ),
           ],
         ),
-      body: Column(
-        children: [
-          if (_errorMessage == null && _loadingProgress < 100)
-            LinearProgressIndicator(
-              value: _loadingProgress == 0 ? null : _loadingProgress / 100.0,
-              minHeight: 3,
-            ),
-          Expanded(
-            child: RefreshIndicator(
-              onRefresh: () async {
-                _refreshCompleter = Completer<void>();
-                _refresh();
-                try {
-                  await _refreshCompleter!.future.timeout(const Duration(seconds: 12));
-                } catch (_) {
-                } finally {
-                  _refreshCompleter = null;
-                }
-              },
-              color: Theme.of(context).primaryColor,
-              child: SingleChildScrollView(
-                physics: const AlwaysScrollableScrollPhysics(),
-                child: SizedBox(
-                  height: MediaQuery.of(context).size.height,
-                  child: _errorMessage != null
-                      ? _buildErrorWidget()
-                      : WebViewWidget(controller: _controller),
+        body: Column(
+          children: [
+            if (_errorMessage == null && _loadingProgress < 100)
+              LinearProgressIndicator(
+                value: _loadingProgress == 0 ? null : _loadingProgress / 100.0,
+                minHeight: 3,
+              ),
+            Expanded(
+              child: RefreshIndicator(
+                onRefresh: () async {
+                  _refreshCompleter = Completer<void>();
+                  _refresh();
+                  try {
+                    await _refreshCompleter!.future.timeout(
+                      const Duration(seconds: 12),
+                    );
+                  } catch (_) {
+                  } finally {
+                    _refreshCompleter = null;
+                  }
+                },
+                color: Theme.of(context).primaryColor,
+                child: SingleChildScrollView(
+                  physics: const AlwaysScrollableScrollPhysics(),
+                  child: SizedBox(
+                    height: MediaQuery.of(context).size.height,
+                    child: _errorMessage != null
+                        ? _buildErrorWidget()
+                        : WebViewWidget(controller: _controller),
+                  ),
                 ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
-      ));
+    );
   }
 
   /// Builds error fallback UI when WebView fails to load.
@@ -232,9 +223,9 @@ class _WebViewScreenState extends State<WebViewScreen> {
               width: 80,
               height: 80,
               decoration: BoxDecoration(
-                color: Colors.red.withOpacity(0.1),
+                color: Colors.red.withValues(alpha: 0.1),
                 shape: BoxShape.circle,
-                border: Border.all(color: Colors.red.withOpacity(0.3)),
+                border: Border.all(color: Colors.red.withValues(alpha: 0.3)),
               ),
               child: const Icon(
                 HugeIcons.strokeRoundedAlertCircle,
@@ -245,7 +236,8 @@ class _WebViewScreenState extends State<WebViewScreen> {
             const SizedBox(height: 24),
             Text(
               'Unable to Load Page',
-              style: TextStyle(fontSize: 20,
+              style: TextStyle(
+                fontSize: 20,
                 fontWeight: FontWeight.w600,
                 color: isDark ? Colors.white : Colors.black,
               ),
@@ -254,7 +246,8 @@ class _WebViewScreenState extends State<WebViewScreen> {
             const SizedBox(height: 8),
             Text(
               _errorMessage ?? 'An error occurred while loading the page.',
-              style: TextStyle(fontSize: 14,
+              style: TextStyle(
+                fontSize: 14,
                 color: isDark ? Colors.grey[400] : Colors.grey[600],
                 height: 1.4,
               ),
@@ -266,12 +259,13 @@ class _WebViewScreenState extends State<WebViewScreen> {
               children: [
                 OutlinedButton.icon(
                   onPressed: () => Navigator.pop(context),
-                  icon: const Icon(HugeIcons.strokeRoundedArrowLeft01, size: 16),
+                  icon: const Icon(
+                    HugeIcons.strokeRoundedArrowLeft01,
+                    size: 16,
+                  ),
                   label: Text(
                     'Go Back',
-                    style: TextStyle(fontSize: 14,
-                      fontWeight: FontWeight.w500,
-                    ),
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
                   ),
                   style: OutlinedButton.styleFrom(
                     foregroundColor: isDark ? Colors.white : Colors.black,
@@ -289,9 +283,7 @@ class _WebViewScreenState extends State<WebViewScreen> {
                   icon: const Icon(HugeIcons.strokeRoundedRefresh, size: 16),
                   label: Text(
                     'Try Again',
-                    style: TextStyle(fontSize: 14,
-                      fontWeight: FontWeight.w500,
-                    ),
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
                   ),
                   style: ElevatedButton.styleFrom(
                     backgroundColor: Theme.of(context).primaryColor,

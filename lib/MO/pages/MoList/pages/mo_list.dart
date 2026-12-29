@@ -9,16 +9,21 @@ import 'package:lottie/lottie.dart';
 import 'package:mobo_manufacturing_app/MO/pages/MoList/model/mo_event.dart';
 import 'package:provider/provider.dart';
 import 'package:intl/intl.dart';
-import 'package:table_calendar/table_calendar.dart';
 import '../../../../LoginPage/services/storage_service.dart';
 import '../../../../core/providers/motion_provider.dart';
 import '../../../../globals.dart';
+import '../../../../shared/widgets/mobo/mobo_list_card.dart';
+import '../../../../shared/widgets/custom_kanban_board.dart';
+import '../../../../shared/widgets/custom_kanban_tile.dart';
+import '../../../../shared/widgets/filter_group_widget.dart';
+import '../../../../shared/widgets/list_kanban_header_widget.dart';
+import '../../../../shared/widgets/mobo/mobo_theme.dart';
 import '../../../../shared/widgets/snackbar.dart';
 import '../../../services/manufacturing_order_service.dart';
-import '../../../widgets/easy_filter.dart';
-import '../../../widgets/search_filter_bar.dart';
+import '../../../services/mo_display.dart';
+import '../../../../shared/navigation/app_page_route.dart';
+import '../../../services/mo_filters.dart';
 import '../../../widgets/shimmer_loading.dart';
-import '../../MoForm/models/user_model.dart';
 import '../../MoForm/pages/mo_form_view_page.dart';
 import '../bloc/mo_graph_event.dart';
 import '../bloc/mo_list_bloc.dart';
@@ -27,6 +32,8 @@ import '../bloc/mo_list_state.dart';
 import '../service/mo_list_service.dart';
 import '../widgets/appointment_bottom_sheet.dart';
 import 'create_mo_page.dart';
+import '../widgets/mo_calendar_card.dart';
+import '../../../../shared/widgets/no_results_empty_state.dart';
 
 /// Top-level page that displays the list of Manufacturing Orders (MOs).
 ///
@@ -64,7 +71,6 @@ class MOListViewState extends State<MOListView> {
   final TextEditingController _searchController = TextEditingController();
   DateTime? selectedScheduleDate;
   DateTime? selectedEndDate;
-  bool _isFilterApplied = false;
   late StorageService storageService;
   late MoListService moService;
   String? selectedStatus;
@@ -79,10 +85,8 @@ class MOListViewState extends State<MOListView> {
   Map<int, num> monthQty = {};
   String _selectedFilter = 'qty_produced';
   String errorMessage = '';
-  List<dynamic> activityTypes = [];
   int? selectedActivityType;
   String? selectedActivityTypeName;
-  List<UserModel> users = [];
   int? selectedUser;
   String? selectedUserName;
   DateTime? selectedDueDate;
@@ -90,25 +94,30 @@ class MOListViewState extends State<MOListView> {
   TextEditingController noteController = TextEditingController();
   bool hasFilters = false;
   bool hasGroupBy = false;
-  final Map<String, String> filterTechnicalNames = {
-    "To Do": "to_do",
-    "Done": "done",
-    "Cancelled": "cancel",
-    "Draft": "draft",
-    "Confirmed": "confirm",
-    "Planned": "planned",
-    "In Progress": "progress",
-    "To Close": "close",
-    "Awaiting Components": "waiting_components",
-    "MO Ready": "mo_ready",
-    "Delays": "delays",
-    "Late Components": "late_components",
+
+  /// Group-by options. A null `value` is the "None" entry, which the sheet
+  /// renders first and follows with a divider.
+  static const Map<String, Map<String, dynamic>> _groupSections = {
+    "None": {"value": null},
+    "Product": {
+      "value": "product",
+      "description": "Cluster orders by the product being manufactured",
+    },
+    "Status": {
+      "value": "status",
+      "description": "Cluster orders by their current stage",
+    },
+    "Procurement Group": {
+      "value": "group",
+      "description": "Cluster orders by the procurement that triggered them",
+    },
   };
 
-  final Map<String, String> groupTechnicalNames = {
-    "Product": "product",
-    "Status": "status",
-    "Procurement Group": "group",
+  /// Label → technical name, used for the group chip in the list header.
+  static final Map<String, String> groupTechnicalNames = {
+    for (final entry in _groupSections.entries)
+      if (entry.value["value"] != null)
+        entry.key: entry.value["value"] as String,
   };
   DateTime _focusedDay = DateTime.now();
   DateTime? _selectedDay;
@@ -124,8 +133,27 @@ class MOListViewState extends State<MOListView> {
     super.initState();
     storageService = StorageService();
     moService = MoListService();
-    loadCalendarMo();
-    loadActivityData();
+    // Background load for the calendar. Nobody awaits it, so a failure — a
+    // server that answers with a web page instead of data, a dropped connection
+    // — would be an unhandled exception; the list has its own loading and error
+    // states, and this simply stays empty.
+    loadCalendarMo().catchError((Object _) {});
+
+    /// The bloc is shared app-wide and is reset when the account changes, so it
+    /// can be sitting in its initial state when this page opens. Loading here
+    /// means the page never depends on somebody else having fetched for it.
+    final bloc = context.read<MOListBloc>();
+    if (bloc.state is MOListInitial) {
+      bloc.add(const FetchMOList(page: 0));
+    } else if (bloc.searchTerm.isNotEmpty) {
+      /// Leaving the tab ends the search. The box is rebuilt empty with this
+      /// page, so a list still filtered by the last visit's search would be
+      /// showing results for something the box doesn't say. Refetched without
+      /// it; the bloc keeps the status filters and grouping.
+      bloc.add(
+        FetchMOList(page: 0, itemsPerPage: _itemsPerPage, searchTerm: ''),
+      );
+    }
   }
 
   @override
@@ -133,17 +161,6 @@ class MOListViewState extends State<MOListView> {
     summaryController.dispose();
     noteController.dispose();
     super.dispose();
-  }
-
-  /// Loads activity types and users for filter bottom sheet
-  Future<void> loadActivityData() async {
-    await moService.initializeClient();
-    final result = await moService.loadActivityType();
-    final userResult = await moService.loadUsers();
-    setState(() {
-      activityTypes = result;
-      users = userResult;
-    });
   }
 
   /// Refreshes calendar appointments based on current filters/search
@@ -160,6 +177,10 @@ class MOListViewState extends State<MOListView> {
       searchTerm: searchTerm,
       selectedFilters: [],
     );
+
+    /// Bail out before building the appointment list: on a disposed page the
+    /// work is thrown away anyway, and the `setState` below would throw.
+    if (!mounted) return;
 
     _appointments = manufacturingOrders
         .where(
@@ -185,7 +206,11 @@ class MOListViewState extends State<MOListView> {
           );
         })
         .toList();
-    graph = await manufacturingOrders;
+
+    /// Not awaited: `manufacturingOrders` is already a resolved list, and
+    /// awaiting it only reintroduces an async gap after the `mounted` check
+    /// above — which is precisely how the disposed-page crash slipped back in.
+    graph = manufacturingOrders;
     computeMonthlyQty(graph, _selectedFilter);
     setState(() {});
   }
@@ -199,6 +224,11 @@ class MOListViewState extends State<MOListView> {
       searchTerm: '',
       selectedFilters: [],
     );
+
+    /// Started from `initState`, so this routinely outlives the page: opening
+    /// the MO tab and moving straight to another one disposes this state before
+    /// the orders come back.
+    if (!mounted) return;
 
     _appointments = manufacturingOrders
         .where(
@@ -225,7 +255,10 @@ class MOListViewState extends State<MOListView> {
         })
         .toList();
 
-    graph = await manufacturingOrders;
+    /// Not awaited: `manufacturingOrders` is already a resolved list, and
+    /// awaiting it only reintroduces an async gap after the `mounted` check
+    /// above — which is precisely how the disposed-page crash slipped back in.
+    graph = manufacturingOrders;
     computeMonthlyQty(graph, _selectedFilter);
 
     setState(() {});
@@ -234,19 +267,11 @@ class MOListViewState extends State<MOListView> {
   /// Fetches next/previous page of MOs via BLoC
   void _fetchPage(int page) {
     isLoadingMore = true;
-    final currentState = context.read<MOListBloc>().state;
-    final List<String> currentFilters = currentState is MOListLoaded
-        ? currentState.selectedFilters
-        : const [];
     context.read<MOListBloc>().add(
-      FetchMOList(
-        page: page,
-        itemsPerPage: _itemsPerPage,
-        searchTerm: _searchController.text,
-        filters: currentFilters,
-      ),
+      FetchMOList(page: page, itemsPerPage: _itemsPerPage),
     );
     Future.delayed(const Duration(seconds: 1), () {
+      if (!mounted) return;
       setState(() {
         isLoadingMore = false;
       });
@@ -274,287 +299,31 @@ class MOListViewState extends State<MOListView> {
       backgroundColor: Colors.transparent,
       builder: (_) => StatefulBuilder(
         builder: (context, setDialogState) {
-          final isDark = Theme.of(context).brightness == Brightness.dark;
-          final groupMap = groupTechnicalNames;
-
-          return Container(
-            height: MediaQuery.of(context).size.height * 0.8,
-            decoration: BoxDecoration(
-              color: isDark ? const Color(0xFF232323) : Colors.white,
-              borderRadius: const BorderRadius.vertical(
-                top: Radius.circular(16),
-              ),
-            ),
-            child: DefaultTabController(
-              length: 2,
-              child: Column(
-                children: [
-                  // Header
-                  Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 20,
-                      vertical: 16,
-                    ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            'Filter & Group By',
-                            style: TextStyle(
-                              color: isDark ? Colors.white : Colors.black87,
-                              fontSize: 18,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                        IconButton(
-                          onPressed: () => Navigator.of(context).pop(),
-                          icon: Icon(
-                            Icons.close,
-                            color: isDark ? Colors.white : Colors.black54,
-                          ),
-                          splashRadius: 20,
-                        ),
-                      ],
-                    ),
-                  ),
-
-                  // Tab bar
-                  Container(
-                    margin: const EdgeInsets.symmetric(horizontal: 16),
-                    decoration: BoxDecoration(
-                      color: isDark ? Colors.grey[800] : Colors.grey[100],
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: TabBar(
-                      indicator: BoxDecoration(
-                        color: isDark
-                            ? Color(0xFF2A2A2A)
-                            : AppStyle.primaryColor,
-                        borderRadius: BorderRadius.circular(10),
-                        boxShadow: [
-                          BoxShadow(
-                            color: isDark
-                                ? Color(0xFF2A2A2A).withOpacity(0.3)
-                                : AppStyle.primaryColor.withOpacity(0.3),
-                            blurRadius: 8,
-                            offset: const Offset(0, 2),
-                          ),
-                        ],
-                      ),
-                      indicatorPadding: const EdgeInsets.all(4),
-                      indicatorSize: TabBarIndicatorSize.tab,
-                      dividerColor: Colors.transparent,
-                      labelColor: Colors.white,
-                      unselectedLabelColor: isDark
-                          ? Colors.grey[400]
-                          : Colors.grey[600],
-                      labelStyle: TextStyle(
-                        fontWeight: FontWeight.w600,
-                        fontSize: 14,
-                      ),
-                      unselectedLabelStyle: TextStyle(
-                        fontWeight: FontWeight.w500,
-                        fontSize: 14,
-                      ),
-                      tabs: [
-                        Tab(height: 48, text: "Filter"),
-                        Tab(height: 48, text: "Group By"),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-
-                  // Tab content
-                  Expanded(
-                    child: TabBarView(
-                      children: [
-                        Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 20),
-                          child: Wrap(
-                            spacing: 8,
-                            runSpacing: 8,
-                            children: filterTechnicalNames.keys.map((label) {
-                              final tech = filterTechnicalNames[label]!;
-                              final selected = tempFilters.contains(tech);
-
-                              return FilterChip(
-                                label: Text(
-                                  label,
-                                  style: TextStyle(
-                                    fontSize: 13,
-                                    color: selected
-                                        ? Colors.white
-                                        : (isDark
-                                              ? Colors.white70
-                                              : Colors.black87),
-                                  ),
-                                ),
-                                selected: selected,
-                                selectedColor: isDark
-                                    ? Color(0xFF131313)
-                                    : AppStyle.primaryColor,
-                                backgroundColor: isDark
-                                    ? const Color(0xFF2A2A2A)
-                                    : Colors.white,
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(8),
-                                ),
-                                checkmarkColor: Colors.white,
-                                onSelected: (val) {
-                                  setDialogState(() {
-                                    if (val) {
-                                      tempFilters.add(tech);
-                                    } else {
-                                      tempFilters.remove(tech);
-                                    }
-                                  });
-                                },
-                              );
-                            }).toList(),
-                          ),
-                        ),
-
-                        ListView(
-                          padding: const EdgeInsets.all(20),
-                          children: groupMap.keys.map((label) {
-                            final tech = groupMap[label]!;
-                            final isSelected = tempGroupBy == tech;
-
-                            return Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                GestureDetector(
-                                  onTap: () {
-                                    setDialogState(() {
-                                      tempGroupBy = tech;
-                                      tempStartDateUnit = null;
-                                    });
-                                  },
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      vertical: 8,
-                                    ),
-                                    margin: const EdgeInsets.only(
-                                      bottom: 6,
-                                      left: 12,
-                                    ),
-                                    child: Row(
-                                      children: [
-                                        Icon(
-                                          isSelected
-                                              ? Icons.radio_button_checked
-                                              : Icons.radio_button_unchecked,
-                                          color: isSelected
-                                              ? (isDark
-                                                    ? Colors.white
-                                                    : AppStyle.primaryColor)
-                                              : Colors.grey,
-                                          size: 22,
-                                        ),
-                                        const SizedBox(width: 12),
-                                        Text(
-                                          label,
-                                          style: TextStyle(
-                                            color: isDark
-                                                ? Colors.white70
-                                                : Colors.black87,
-                                            fontSize: 15,
-                                            fontWeight: FontWeight.w500,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            );
-                          }).toList(),
-                        ),
-                      ],
-                    ),
-                  ),
-
-                  Container(
-                    padding: const EdgeInsets.all(20),
-                    decoration: BoxDecoration(
-                      color: isDark ? Colors.grey[850] : Colors.grey[50],
-                      border: Border(
-                        top: BorderSide(
-                          color: isDark ? Colors.grey[700]! : Colors.grey[200]!,
-                        ),
-                      ),
-                    ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: OutlinedButton(
-                            onPressed: () {
-                              Navigator.pop(context);
-                              bloc.add(ClearFilters());
-                            },
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: isDark
-                                  ? Colors.white
-                                  : Colors.black87,
-                              side: BorderSide(
-                                color: isDark
-                                    ? Colors.grey[600]!
-                                    : Colors.grey[300]!,
-                              ),
-                              padding: const EdgeInsets.symmetric(vertical: 12),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(8),
-                              ),
-                            ),
-                            child: Text(
-                              'Clear All',
-                              style: TextStyle(
-                                color: isDark ? Colors.white : Colors.black,
-                                fontWeight: FontWeight.normal,
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          flex: 2,
-                          child: ElevatedButton(
-                            onPressed: () {
-                              bloc.add(
-                                ApplyFiltersAndGroupBy(
-                                  filters: tempFilters,
-                                  groupBy: tempGroupBy,
-                                  startDateUnit: tempStartDateUnit,
-                                ),
-                              );
-                              Navigator.pop(context);
-                            },
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: isDark
-                                  ? Colors.white
-                                  : AppStyle.primaryColor,
-                              foregroundColor: Colors.white,
-                              padding: const EdgeInsets.symmetric(vertical: 12),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(8),
-                              ),
-                            ),
-                            child: Text(
-                              'Apply',
-                              style: TextStyle(
-                                color: isDark ? Colors.black : Colors.white,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
+          return FilterGroupWidget(
+            title: 'Manufacturing Orders',
+            setDialogState: setDialogState,
+            filterMap: manufacturingOrderFilterSections,
+            groupMap: _groupSections,
+            tempFilters: tempFilters,
+            tempGroupBy: tempGroupBy,
+            tempDateUnit: tempStartDateUnit,
+            onGroupByChanged: (value) => tempGroupBy = value,
+            onDateUnitChanged: (value) => tempStartDateUnit = value,
+            onClear: () {
+              Navigator.pop(context);
+              _searchController.clear();
+              bloc.add(ClearFilters());
+            },
+            onSubmit: () {
+              bloc.add(
+                ApplyFiltersAndGroupBy(
+                  filters: tempFilters,
+                  groupBy: tempGroupBy,
+                  startDateUnit: tempStartDateUnit,
+                ),
+              );
+              Navigator.pop(context);
+            },
           );
         },
       ),
@@ -582,28 +351,62 @@ class MOListViewState extends State<MOListView> {
   }
 
   /// Returns color for status chip/label
-  Color _getStatusColor(String status) {
-    switch (status.toLowerCase()) {
-      case "confirmed":
-        return Colors.purple;
-      case "draft":
-        return Colors.black;
-      case "progress":
-        return Colors.blue;
-      case "done":
-        return Colors.green;
-      case "to_close":
-        return Colors.orange;
-      case "cancel":
-        return Colors.red;
-      default:
-        return Colors.black54;
+  Color _getStatusColor(String status) => moStateColor(status);
+
+  /// Order Odoo lists manufacturing states in, so the Kanban columns read
+  /// left-to-right in workflow order rather than in whatever order the records
+  /// happened to arrive.
+  static const List<String> _stateOrder = [
+    'draft',
+    'confirmed',
+    'progress',
+    'to_close',
+    'done',
+    'cancel',
+  ];
+
+  /// Builds the Kanban column descriptors (`{'id', 'name'}`) from the states
+  /// actually present in [items].
+  List<Map<String, dynamic>> _kanbanStages(List<dynamic> items) {
+    final states = <String>{};
+    for (final item in items) {
+      states.add((item['state'] ?? 'unknown').toString());
     }
+
+    final ordered = states.toList()
+      ..sort((a, b) {
+        final ai = _stateOrder.indexOf(a);
+        final bi = _stateOrder.indexOf(b);
+        // Unknown states keep their alphabetical order, after the known ones.
+        if (ai == -1 && bi == -1) return a.compareTo(b);
+        if (ai == -1) return 1;
+        if (bi == -1) return -1;
+        return ai.compareTo(bi);
+      });
+
+    return ordered
+        .map((s) => {'id': s.hashCode, 'name': _getStatusLabel(s)})
+        .toList();
   }
 
   /// Refreshes the entire MO list via BLoC
-  Future<void> refreshMo() async {
-    context.read<MOListBloc>().add(const FetchMOList());
+  ///
+  /// Asked for when an order that was opened from the list is closed, so what
+  /// was changed there shows. It keeps the search, filters, grouping and page
+  /// the list was on: it only reloads them.
+  ///
+  /// [firstPage] goes back to the first page instead, for when a new order
+  /// should show where it sorts.
+  Future<void> refreshMo({bool firstPage = false}) async {
+    final bloc = context.read<MOListBloc>();
+    final state = bloc.state;
+    final loaded = state is MOListLoaded ? state : _lastLoaded;
+    bloc.add(
+      FetchMOList(
+        page: firstPage ? 0 : loaded?.currentPage ?? 0,
+        itemsPerPage: loaded?.itemsPerPage ?? _itemsPerPage,
+      ),
+    );
   }
 
   /// Extracts MO items from calendar appointments (for graph/filtering)
@@ -616,229 +419,75 @@ class MOListViewState extends State<MOListView> {
     }).toList();
   }
 
-  /// Builds the pagination bar with page info, prev/next arrows, and active filters/group info
-  Widget _buildPaginationBar(MOListLoaded state, int totalPages) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
+  /// View modes offered by the header's view switcher.
+  static const List<ViewOption> _viewOptions = [
+    ViewOption(value: 'list', label: 'List', icon: Icons.menu),
+    ViewOption(value: 'kanban', label: 'Kanban', icon: Icons.view_kanban),
+    ViewOption(
+      value: 'calendar',
+      label: 'Calendar',
+      icon: HugeIcons.strokeRoundedCalendar03,
+    ),
+    ViewOption(value: 'graph', label: 'Graph', icon: Icons.bar_chart),
+  ];
 
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      child: ConstrainedBox(
-        constraints: BoxConstraints(
-          minWidth: MediaQuery.of(context).size.width - 15,
-        ),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 8.0,horizontal: 8),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              // Active filters/group badges
-              Builder(
-                builder: (context) {
-                  hasFilters = state.selectedFilters.isNotEmpty;
-                  hasGroupBy = (state.selectedGroupBy?.isNotEmpty ?? false);
+  /// Last loaded list state, kept so the header's counts and chips do not blink
+  /// back to zero while a search or page change is in flight — the BLoC emits
+  /// `MOListLoading` on every keystroke.
+  MOListLoaded? _lastLoaded;
 
-                  if (!hasFilters && !hasGroupBy) {
-                    return Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 4,
-                        vertical: 6,
-                      ),
-                      child: Text(
-                        "No filters applied",
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: isDark ? Colors.white70 : Colors.black54,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                    );
-                  }
+  /// Builds the search / filter / pagination header shown above every view.
+  ///
+  /// Holds the search field, the filter button, the active filter & group
+  /// chips, the view switcher and the pagination controls.
+  Widget _buildHeader(MOListState state) {
+    if (state is MOListLoaded) _lastLoaded = state;
+    final loaded = state is MOListLoaded ? state : _lastLoaded;
 
-                  String? groupDisplayName;
-                  if (hasGroupBy) {
-                    final groupMap = {
-                      "Product": "product",
-                      "Status": "status",
-                      "Procurement Group": "group",
-                    };
+    final total = loaded?.totalCount ?? 0;
+    final page = loaded?.currentPage ?? 0;
+    final perPage = loaded?.itemsPerPage ?? _itemsPerPage;
 
-                    groupDisplayName = groupMap.keys.firstWhere(
-                      (key) => groupMap[key] == state.selectedGroupBy,
-                      orElse: () => state.selectedGroupBy!.replaceAll('_', ' '),
-                    );
-                  }
-                  return Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (hasFilters)
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 4,
-                          ),
-                          decoration: BoxDecoration(
-                            color: isDark ? Colors.white70 : Colors.black,
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                state.selectedFilters.length.toString(),
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: isDark ? Colors.black : Colors.white,
-                                  fontWeight: FontWeight.w500,
-                                ),
-                              ),
-                              const SizedBox(width: 4),
-                              Text(
-                                "Active",
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: isDark ? Colors.black : Colors.white,
-                                  fontWeight: FontWeight.w500,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      if (hasGroupBy) ...[
-                        if (hasFilters) const SizedBox(width: 8),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 4,
-                          ),
-                          decoration: BoxDecoration(
-                            color: isDark ? Colors.white70 : Colors.black,
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                HugeIcons.strokeRoundedLayer,
-                                size: 16,
-                                color: isDark ? Colors.black : Colors.white,
-                              ),
-                              const SizedBox(width: 6),
-                              Text(
-                                groupDisplayName ?? "Group",
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: isDark ? Colors.black : Colors.white,
-                                  fontWeight: FontWeight.w500,
-                                ),
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ],
-                  );
-                },
-              ),
+    // Records listed up to and including the current page — drives the
+    // "next page" arrow.
+    final listed = total == 0 ? 0 : ((page + 1) * perPage).clamp(0, total);
 
-              // Pagination controls
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 6,
-                    ),
-                    decoration: BoxDecoration(
-                      color: isDark ? Colors.grey[800] : Colors.grey[100],
-                      borderRadius: BorderRadius.circular(20),
-                      border: Border.all(
-                        color: isDark ? Colors.grey[700]! : Colors.grey[300]!,
-                        width: 1,
-                      ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          state.pageRange,
-                          style: TextStyle(
-                            color: isDark ? Colors.white70 : Colors.black87,
-                            fontSize: 14,
-                          ),
-                        ),
-                        Text(
-                          '/',
-                          style: TextStyle(
-                            color: isDark ? Colors.white70 : Colors.black87,
-                            fontSize: 14,
-                          ),
-                        ),
-                        Text(
-                          '${state.totalCount}',
-                          style: TextStyle(
-                            color: isDark ? Colors.white70 : Colors.black87,
-                            fontSize: 14,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-
-                  Container(
-                    margin: const EdgeInsets.symmetric(horizontal: 4.0),
-                    child: InkWell(
-                      onTap: state.currentPage > 0
-                          ? () => _fetchPage(state.currentPage - 1)
-                          : null,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          vertical: 8.0,
-                          horizontal: 4,
-                        ),
-                        child: Icon(
-                          HugeIcons.strokeRoundedArrowLeft01,
-                          size: 20,
-                          color: state.currentPage > 0
-                              ? (isDark ? Colors.white : Colors.black87)
-                              : (isDark ? Colors.grey[600] : Colors.grey[400]),
-                        ),
-                      ),
-                    ),
-                  ),
-                  Container(
-                    margin: const EdgeInsets.symmetric(horizontal: 4.0),
-                    child: InkWell(
-                      onTap:
-                          (state.currentPage + 1) * state.itemsPerPage <
-                              state.totalCount
-                          ? () => _fetchPage(state.currentPage + 1)
-                          : null,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          vertical: 8.0,
-                          horizontal: 4,
-                        ),
-                        child: Icon(
-                          HugeIcons.strokeRoundedArrowRight01,
-                          size: 20,
-                          color:
-                              (state.currentPage + 1) * state.itemsPerPage <
-                                  state.totalCount
-                              ? (isDark ? Colors.white : Colors.black87)
-                              : (isDark ? Colors.grey[600] : Colors.grey[400]),
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ],
+    return ListKanbanHeaderWidget(
+      title: 'Manufacturing Orders',
+      controller: _searchController,
+      selectedFilters: loaded?.selectedFilters ?? const [],
+      selectedGroupBy: loaded?.selectedGroupBy,
+      groupMap: groupTechnicalNames,
+      currentPageCount: loaded?.pageRange ?? '0',
+      totalCount: '$total',
+      displayedCount: listed,
+      currentPage: page + 1,
+      isSearchLoading: state is MOListLoading,
+      isPaginationLoading: isLoadingMore,
+      viewOptions: _viewOptions,
+      selectedView: selectedView,
+      onViewChanged: (view) => setState(() => selectedView = view),
+      sortOptions: [
+        for (final sort in manufacturingOrderSorts.entries)
+          ViewOption(
+            value: sort.value,
+            label: sort.key,
+            icon: Icons.sort_rounded,
           ),
-        ),
-      ),
+      ],
+      selectedSort: context.read<MOListBloc>().order,
+      onSortChanged: (order) =>
+          context.read<MOListBloc>().add(SortMOList(order)),
+      onPressed: () => openFilterGroupBySheet(context),
+      onChanged: _onSearchChanged,
+      onPrevious: page > 0 ? () => _fetchPage(page - 1) : () {},
+      onNext: listed < total ? () => _fetchPage(page + 1) : () {},
     );
+  }
+
+  /// Live search — the bloc keeps the active filters and grouping in place.
+  void _onSearchChanged(String value) {
+    context.read<MOListBloc>().add(FetchMOList(searchTerm: value));
   }
 
   /// Builds a centered message with Lottie animation, title, subtitle, and optional button
@@ -889,7 +538,40 @@ class MOListViewState extends State<MOListView> {
     );
   }
 
-  /// Builds a tappable card for a single Manufacturing Order
+  /// The create (+) button of every view of the list.
+  Widget _createMoButton() => FloatingActionButton(
+    onPressed: _openCreateMo,
+    tooltip: 'Add Manufacturing Order',
+    child: Icon(HugeIcons.strokeRoundedPlusSign, size: 18),
+  );
+
+  /// Opens the New MO form; a created order shows in the list, from its first
+  /// page, with a confirmation.
+  void _openCreateMo() {
+    final reduceMotion = Provider.of<MotionProvider>(
+      context,
+      listen: false,
+    ).reduceMotion;
+    Navigator.of(context)
+        .push(
+          AppPageRoute(
+            reduceMotion: reduceMotion,
+            builder: (_) => const CreateMOViewPage(),
+          ),
+        )
+        .then((result) {
+          if (result != true || !mounted) return;
+          CustomSnackbar.showSuccess(
+            context,
+            'Manufacturing Order created successfully!',
+          );
+          refreshMo(firstPage: true);
+        });
+  }
+
+  /// The card of one manufacturing order, in the plain and the grouped list
+  /// alike: reference and status, product, quantities with their unit, and the
+  /// start as Odoo's list shows it.
   Widget _buildMoCard(
     BuildContext context,
     Map<String, dynamic> item,
@@ -897,195 +579,56 @@ class MOListViewState extends State<MOListView> {
   ) {
     final motionProvider = Provider.of<MotionProvider>(context, listen: false);
 
-    DateTime? startDate;
-    if (item['date_start'] != null &&
-        item['date_start'].toString().isNotEmpty) {
-      try {
-        startDate = DateTime.parse("${item['date_start']}Z").toLocal();
-      } catch (e) {
-        startDate = null;
-      }
-    }
-
-    String daysAgoText = '';
-    if (startDate != null) {
-      final difference = DateTime.now().difference(startDate).inDays;
-      if (difference == 0) {
-        daysAgoText = 'Today';
-      } else if (difference == 1) {
-        daysAgoText = '1 day ago';
-      } else if (difference > 1) {
-        daysAgoText = '$difference days ago';
-      } else if (difference < 0) {
-        daysAgoText = 'In ${-difference} day${-difference == 1 ? '' : 's'}';
-      }
-    }
-
     final statusLabel = _getStatusLabel(item['state'] ?? '');
     final statusColor = _getStatusColor(item['state'] ?? '');
-
     final productName =
-        (item['product_id'] is List && item['product_id'].length > 1)
-        ? item['product_id'][1].toString()
-        : 'No Product';
+        item['product_id'] is List && (item['product_id'] as List).length > 1
+        ? (item['product_id'][1] as String).replaceFirst(
+            RegExp(r'^\[.*?\]\s*'),
+            '',
+          )
+        : null;
+    final start = moStartLabel(item['date_start']);
+    // Red once the start has passed, orange on the day, as in Odoo's list.
+    final startColor = start == null
+        ? null
+        : start.isPast
+        ? StatusColors.red
+        : start.isToday
+        ? StatusColors.orange
+        : null;
 
-    final qtyToProduce = item['product_qty']?.toString() ?? '0';
-    final qtyProduced = item['qty_produced']?.toString() ?? '0';
-
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(12),
-        onTap: () {
-          Navigator.of(context).push(
-            PageRouteBuilder(
-              pageBuilder: (context, animation, secondaryAnimation) =>
-                  MOFormViewPage(moItem: item, refreshMo: refreshMo),
-              transitionDuration: motionProvider.reduceMotion
-                  ? Duration.zero
-                  : const Duration(milliseconds: 300),
-              transitionsBuilder:
-                  (context, animation, secondaryAnimation, child) {
-                    if (motionProvider.reduceMotion) return child;
-                    return FadeTransition(opacity: animation, child: child);
-                  },
-            ),
-          );
-        },
-        child: Container(
-          margin: const EdgeInsets.only(bottom: 12),
-          decoration: BoxDecoration(
-            color: isDark ? Colors.grey[850] : Colors.white,
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(
-              color: isDark ? Colors.grey[850]! : Colors.grey[200]!,
-              width: 0.5,
-            ),
-            boxShadow: [
-              BoxShadow(
-                color: const Color(0xFF000000).withOpacity(0.05),
-                offset: const Offset(0, 6),
-                blurRadius: 16,
-                spreadRadius: 2,
-              ),
-            ],
+    return MoboListCard(
+      onTap: () {
+        Navigator.of(context).push(
+          AppPageRoute(
+            reduceMotion: motionProvider.reduceMotion,
+            builder: (_) => MOFormViewPage(moItem: item, refreshMo: refreshMo),
           ),
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        item['name'] ?? 'Unnamed MO',
-                        style: TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w700,
-                          color: isDark ? Colors.white : AppStyle.primaryColor,
-                        ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-
-                      const SizedBox(height: 6),
-
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              productName,
-                              style: TextStyle(
-                                fontSize: 13,
-                                color: isDark ? Colors.white70 : Colors.black87,
-                              ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                          if (daysAgoText.isNotEmpty)
-                            Container(
-                              margin: const EdgeInsets.only(left: 8),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                                vertical: 3,
-                              ),
-                              decoration: BoxDecoration(
-                                color: isDark
-                                    ? Colors.grey[800]
-                                    : Colors.grey[200],
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                              child: Text(
-                                daysAgoText,
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  color: isDark
-                                      ? Colors.grey[400]!
-                                      : Colors.grey[700]!,
-                                ),
-                              ),
-                            ),
-                        ],
-                      ),
-
-                      const SizedBox(height: 6),
-
-                      Row(
-                        children: [
-                          Text(
-                            'To Produce: $qtyToProduce',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: isDark
-                                  ? Colors.grey[400]!
-                                  : Colors.grey[700]!,
-                            ),
-                          ),
-                          const SizedBox(width: 12),
-                          Text(
-                            'Produced: $qtyProduced',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: isDark
-                                  ? Colors.grey[400]!
-                                  : Colors.grey[700]!,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 6,
-                  ),
-                  decoration: BoxDecoration(
-                    color: statusColor.withOpacity(isDark ? 0.25 : 0.15),
-                    borderRadius: BorderRadius.circular(20),
-                    border: Border.all(
-                      color: statusColor.withOpacity(0.4),
-                      width: 1,
-                    ),
-                  ),
-                  child: Text(
-                    statusLabel,
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                      color: statusColor,
-                    ),
-                  ),
-                ),
-              ],
-            ),
+        );
+      },
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          MoboListCardHeader(
+            title: item['name'] ?? 'Unnamed',
+            badges: [StatusColors.buildStatusBadge(statusLabel, statusColor)],
           ),
-        ),
+          if (productName != null)
+            MoboListCardLine('Product: $productName', top: 8),
+          MoboListCardLine(
+            'To Produce: ${moQuantityText(item['product_qty'], item)}',
+          ),
+          MoboListCardLine(
+            'Produced: ${moQuantityText(item['qty_produced'], item)}',
+          ),
+          if (start != null)
+            MoboListCardFooter(
+              label: 'Scheduled Date',
+              value: start.text,
+              valueColor: startColor,
+            ),
+        ],
       ),
     );
   }
@@ -1098,29 +641,10 @@ class MOListViewState extends State<MOListView> {
         title: 'Something went wrong',
         subtitle: 'Tap Retry to refresh',
         isDark: isDark,
-        button: OutlinedButton(
-          style: OutlinedButton.styleFrom(
-            foregroundColor: isDark ? Colors.white : AppStyle.primaryColor,
-            side: BorderSide(
-              color: isDark
-                  ? Colors.grey[600]!
-                  : AppStyle.primaryColor.withOpacity(0.3),
-            ),
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(8),
-            ),
-          ),
+        button: RetryButton(
           onPressed: () async {
-            context.read<MOListBloc>().add(const FetchMOList());
+            refreshMo();
           },
-          child: Text(
-            'Retry',
-            style: TextStyle(
-              color: isDark ? Colors.white : AppStyle.primaryColor,
-              fontWeight: FontWeight.w400,
-            ),
-          ),
         ),
       ),
     );
@@ -1137,70 +661,10 @@ class MOListViewState extends State<MOListView> {
 
     return Column(
       children: [
-        SearchFilterBar(
-          searchController: _searchController,
-          selectedScheduleDate: selectedScheduleDate,
-          selectedEndDate: selectedEndDate,
-          isFilterApplied: _isFilterApplied,
-          selectedView: selectedView ?? '',
-          onClearFilter: () {
-            _searchController.clear();
-            selectedScheduleDate = null;
-            selectedEndDate = null;
-            _isFilterApplied = false;
-            applyCalendarFilter('', null, null);
-
-            context.read<MOListBloc>().add(
-              FetchMOList(searchTerm: _searchController.text, filters: []),
-            );
-
-            setState(() {});
-          },
-          onFilterApplied:
-              (modalScheduledDate, modalEndDate, applied, searchTerm) {
-                setState(() {
-                  selectedScheduleDate = modalScheduledDate;
-                  selectedEndDate = modalEndDate;
-                  _isFilterApplied = applied;
-                  currentPage = 0;
-                });
-                _fetchPage(0);
-                applyCalendarFilter(
-                  searchTerm,
-                  modalScheduledDate,
-                  modalEndDate,
-                );
-              },
+        BlocBuilder<MOListBloc, MOListState>(
+          builder: (context, state) => _buildHeader(state),
         ),
-        EasyFilterBar(
-          selectedStatus: selectedStatus,
-          onSelected: (status) {
-            setState(() {
-              selectedStatus = status;
-            });
-            applyCalendarFilter(
-              _searchController.text,
-              selectedScheduleDate,
-              selectedEndDate,
-            );
-            final currentState = context.read<MOListBloc>().state;
-            final List<String> currentFilters = currentState is MOListLoaded
-                ? currentState.selectedFilters
-                : const [];
-            context.read<MOListBloc>().add(
-              FetchMOList(
-                searchTerm: _searchController.text,
-                filters: currentFilters,
-              ),
-            );
-          },
-          selectedView: selectedView ?? 'list',
-          onViewChanged: (view) {
-            setState(() {
-              selectedView = view;
-            });
-          },
-        ),
+
         Expanded(
           child: BlocBuilder<MOListBloc, MOListState>(
             builder: (context, state) {
@@ -1211,62 +675,24 @@ class MOListViewState extends State<MOListView> {
                 return _buildErrorState(isDark);
               }
               if (state is MOListLoaded) {
-                final totalPages = (state.totalCount / state.itemsPerPage)
-                    .ceil();
                 if (state.moItems.isEmpty) {
                   hasFilters = state.selectedFilters.isNotEmpty;
                   hasGroupBy = (state.selectedGroupBy?.isNotEmpty ?? false);
 
                   return Column(
                     children: [
-                      _buildPaginationBar(state, totalPages),
-
                       Expanded(
                         child: Center(
-                          child: _buildCenteredLottie(
-                            lottie: 'assets/empty_ghost.json',
-                            title: 'No manufacturing order found',
-                            subtitle: hasFilters
-                                ? 'Try adjusting your filter'
-                                : null,
-                            isDark: isDark,
-                            button: hasFilters
-                                ? OutlinedButton(
-                                    style: OutlinedButton.styleFrom(
-                                      foregroundColor: isDark
-                                          ? Colors.white
-                                          : AppStyle.primaryColor,
-                                      side: BorderSide(
-                                        color: isDark
-                                            ? Colors.grey[600]!
-                                            : AppStyle.primaryColor.withOpacity(
-                                                0.3,
-                                              ),
-                                      ),
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 20,
-                                        vertical: 12,
-                                      ),
-                                      shape: RoundedRectangleBorder(
-                                        borderRadius: BorderRadius.circular(8),
-                                      ),
-                                    ),
-                                    onPressed: () {
-                                      context.read<MOListBloc>().add(
-                                        ClearFilters(),
-                                      );
-                                    },
-                                    child: Text(
-                                      'Clear All Filters',
-                                      style: TextStyle(
-                                        color: isDark
-                                            ? Colors.white
-                                            : AppStyle.primaryColor,
-                                        fontWeight: FontWeight.w400,
-                                      ),
-                                    ),
-                                  )
-                                : null,
+                          child: NoResultsEmptyState(
+                            emptyTitle: 'No manufacturing orders found',
+                            showClearFilters:
+                                hasFilters ||
+                                hasGroupBy ||
+                                _searchController.text.isNotEmpty,
+                            onClearFilters: () {
+                              _searchController.clear();
+                              context.read<MOListBloc>().add(ClearFilters());
+                            },
                           ),
                         ),
                       ),
@@ -1278,7 +704,6 @@ class MOListViewState extends State<MOListView> {
                     children: [
                       Column(
                         children: [
-                          _buildPaginationBar(state, totalPages),
                           Expanded(
                             child: Stack(
                               children: [
@@ -1288,9 +713,7 @@ class MOListViewState extends State<MOListView> {
                                   Padding(
                                     padding: const EdgeInsets.all(8.0),
                                     child: RefreshIndicator(
-                                      onRefresh: () async => context
-                                          .read<MOListBloc>()
-                                          .add(const FetchMOList()),
+                                      onRefresh: refreshMo,
                                       child: ListView.builder(
                                         physics:
                                             const AlwaysScrollableScrollPhysics(),
@@ -1311,14 +734,23 @@ class MOListViewState extends State<MOListView> {
                                               true;
 
                                           return Container(
-                                            margin: const EdgeInsets.only(bottom: 12),
+                                            margin: const EdgeInsets.only(
+                                              bottom: 12,
+                                            ),
                                             decoration: BoxDecoration(
-                                              color: isDark ? Colors.grey[900] : Colors.white,
-                                              borderRadius: BorderRadius.circular(12),
+                                              color: isDark
+                                                  ? Colors.grey[900]
+                                                  : Colors.white,
+                                              borderRadius:
+                                                  BorderRadius.circular(12),
                                               border: Border.all(
                                                 color: isDark
-                                                    ? Colors.white.withOpacity(0.08)
-                                                    : Colors.black.withOpacity(0.06),
+                                                    ? Colors.white.withValues(
+                                                        alpha: 0.08,
+                                                      )
+                                                    : Colors.black.withValues(
+                                                        alpha: 0.06,
+                                                      ),
                                               ),
                                             ),
                                             child: Column(
@@ -1334,9 +766,10 @@ class MOListViewState extends State<MOListView> {
                                                         );
                                                   },
                                                   child: Padding(
-                                                    padding: const EdgeInsets.all(
-                                                      16,
-                                                    ),
+                                                    padding:
+                                                        const EdgeInsets.all(
+                                                          16,
+                                                        ),
                                                     child: Row(
                                                       children: [
                                                         Expanded(
@@ -1347,6 +780,10 @@ class MOListViewState extends State<MOListView> {
                                                             children: [
                                                               Text(
                                                                 groupName,
+                                                                maxLines: 2,
+                                                                overflow:
+                                                                    TextOverflow
+                                                                        .ellipsis,
                                                                 style: TextStyle(
                                                                   color: isDark
                                                                       ? Colors
@@ -1413,251 +850,36 @@ class MOListViewState extends State<MOListView> {
                                   ),
                                 ] else ...[
                                   Padding(
-                                    padding: const EdgeInsets.all(16.0),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                    ),
                                     child: RefreshIndicator(
-                                      onRefresh: () async => context
-                                          .read<MOListBloc>()
-                                          .add(const FetchMOList()),
+                                      onRefresh: refreshMo,
                                       child: ListView.builder(
                                         itemCount: state.moItems.length,
-                                        itemBuilder: (context, index) {
-                                          final item = state.moItems[index];
-
-                                          DateTime? startDate;
-                                          if (item['date_start'] != null) {
-                                            startDate = DateTime.tryParse(
-                                              item['date_start'],
-                                            );
-                                          }
-                                          String daysAgoText = '';
-                                          if (startDate != null) {
-                                            final difference = DateTime.now()
-                                                .difference(startDate)
-                                                .inDays;
-                                            if (difference == 0) {
-                                              daysAgoText = 'Today';
-                                            } else if (difference == 1) {
-                                              daysAgoText = '1 day ago';
-                                            } else {
-                                              daysAgoText =
-                                                  '$difference days ago';
-                                            }
-                                          }
-
-                                          final statusLabel = _getStatusLabel(
-                                            item['state'] ?? '',
-                                          );
-                                          final statusColor = _getStatusColor(
-                                            item['state'] ?? '',
-                                          );
-
-                                          return Container(
-                                            margin: const EdgeInsets.only(bottom: 12),
-                                            decoration: BoxDecoration(
-                                              color: isDark ? Colors.grey[850] : Colors.white,
-                                              borderRadius: BorderRadius.circular(12),
-                                              border: Border.all(
-                                                color: isDark ? Colors.grey[850]! : Colors.grey[200]!,
-                                                width: 0.5,
-                                              ),
-                                              boxShadow: [
-                                                BoxShadow(
-                                                  color: const Color(0xFF000000).withOpacity(0.05),
-                                                  offset: const Offset(0, 6),
-                                                  blurRadius: 16,
-                                                  spreadRadius: 2,
-                                                ),
-                                              ],
-                                            ),
-                                            child: ListTile(
-                                              contentPadding:
+                                        itemBuilder: (context, index) =>
+                                            Padding(
+                                              padding:
                                                   const EdgeInsets.symmetric(
-                                                    horizontal: 16,
-                                                    vertical: 8,
+                                                    horizontal: 8,
                                                   ),
-                                              title: Text(
-                                                item['name'] ?? 'Unnamed',
-                                                style: TextStyle(
-                                                  fontWeight: FontWeight.bold,
-                                                  color: isDark
-                                                      ? Colors.white
-                                                      : AppStyle.primaryColor,
-                                                ),
+                                              child: _buildMoCard(
+                                                context,
+                                                state.moItems[index],
+                                                isDark,
                                               ),
-                                              subtitle: Column(
-                                                crossAxisAlignment:
-                                                    CrossAxisAlignment.start,
-                                                children: [
-                                                  if (item['product_id'] != null)
-                                                    Text(
-                                                      'Product: ${item['product_id'][1]}',
-                                                      softWrap: true,
-                                                      overflow:
-                                                          TextOverflow.visible,
-                                                      style: TextStyle(
-                                                        fontWeight:
-                                                            FontWeight.normal,
-                                                        color: isDark
-                                                            ? Colors.white54
-                                                            : Colors.black54,
-                                                      ),
-                                                    ),
-                                                ],
-                                              ),
-                                              trailing: Container(
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                      horizontal: 8,
-                                                      vertical: 4,
-                                                    ),
-                                                decoration: BoxDecoration(
-                                                  color: isDark
-                                                      ? Color(0xFF2A2A2A)
-                                                      : statusColor.withOpacity(
-                                                          0.1,
-                                                        ),
-                                                  borderRadius:
-                                                      BorderRadius.circular(12),
-                                                ),
-                                                child: Text(
-                                                  statusLabel,
-                                                  style: TextStyle(
-                                                    color: isDark
-                                                        ? Colors.white
-                                                        : statusColor,
-                                                    fontWeight: FontWeight.bold,
-                                                    fontSize: 13,
-                                                  ),
-                                                ),
-                                              ),
-                                              onTap: () {
-                                                Navigator.of(context).push(
-                                                  PageRouteBuilder(
-                                                    pageBuilder:
-                                                        (
-                                                          context,
-                                                          animation,
-                                                          secondaryAnimation,
-                                                        ) => MOFormViewPage(
-                                                          moItem: item,
-                                                          refreshMo: refreshMo,
-                                                        ),
-                                                    transitionDuration:
-                                                        motionProvider
-                                                            .reduceMotion
-                                                        ? Duration.zero
-                                                        : const Duration(
-                                                            milliseconds: 300,
-                                                          ),
-                                                    reverseTransitionDuration:
-                                                        motionProvider
-                                                            .reduceMotion
-                                                        ? Duration.zero
-                                                        : const Duration(
-                                                            milliseconds: 300,
-                                                          ),
-                                                    transitionsBuilder:
-                                                        (
-                                                          context,
-                                                          animation,
-                                                          secondaryAnimation,
-                                                          child,
-                                                        ) {
-                                                          if (motionProvider
-                                                              .reduceMotion) {
-                                                            return child;
-                                                          }
-                                                          return FadeTransition(
-                                                            opacity: animation,
-                                                            child: child,
-                                                          );
-                                                        },
-                                                  ),
-                                                );
-                                              },
                                             ),
-                                          );
-                                        },
-                                      ),
-                                    ),
-                                  ),
-                                  Positioned(
-                                    bottom: 16,
-                                    right: 16,
-                                    child: FloatingActionButton(
-                                      onPressed: () {
-                                        Navigator.of(context)
-                                            .push(
-                                              PageRouteBuilder(
-                                                pageBuilder:
-                                                    (
-                                                      context,
-                                                      animation,
-                                                      secondaryAnimation,
-                                                    ) =>
-                                                        const CreateMOViewPage(),
-                                                transitionDuration:
-                                                    motionProvider.reduceMotion
-                                                    ? Duration.zero
-                                                    : const Duration(
-                                                        milliseconds: 300,
-                                                      ),
-                                                reverseTransitionDuration:
-                                                    motionProvider.reduceMotion
-                                                    ? Duration.zero
-                                                    : const Duration(
-                                                        milliseconds: 300,
-                                                      ),
-                                                transitionsBuilder:
-                                                    (
-                                                      context,
-                                                      animation,
-                                                      secondaryAnimation,
-                                                      child,
-                                                    ) {
-                                                      if (motionProvider
-                                                          .reduceMotion) {
-                                                        return child;
-                                                      }
-                                                      return FadeTransition(
-                                                        opacity: animation,
-                                                        child: child,
-                                                      );
-                                                    },
-                                              ),
-                                            )
-                                            .then((result) {
-                                              if (result == true) {
-                                                CustomSnackbar.showSuccess(
-                                                  context,
-                                                  'Manufacturing Order created successfully!',
-                                                );
-                                                context.read<MOListBloc>().add(
-                                                  const FetchMOList(),
-                                                );
-                                              }
-                                            });
-                                      },
-                                      backgroundColor: isDark
-                                          ? Colors.white
-                                          : AppStyle.primaryColor,
-                                      tooltip: 'Add Manufacturing Order',
-                                      child: Stack(
-                                        alignment: Alignment.topRight,
-                                        clipBehavior: Clip.none,
-                                        children: [
-                                          Icon(
-                                            HugeIcons.strokeRoundedPlusSign,
-                                            size: 18,
-                                            color: isDark
-                                                ? Colors.black
-                                                : Colors.white,
-                                          ),
-                                        ],
                                       ),
                                     ),
                                   ),
                                 ],
+                                // Whatever the grouping: creating an order
+                                // does not depend on how the list is shown.
+                                Positioned(
+                                  bottom: 16,
+                                  right: 16,
+                                  child: _createMoButton(),
+                                ),
                               ],
                             ),
                           ),
@@ -1668,455 +890,176 @@ class MOListViewState extends State<MOListView> {
                 }
 
                 if (selectedView == "kanban") {
-                  final groupedItems = <String, List<Map<String, dynamic>>>{};
-                  for (var item in state.moItems) {
-                    final status = item['state'] ?? 'unknown';
-                    groupedItems.putIfAbsent(status, () => []).add(item);
-                  }
-
-                  return Column(
+                  return Stack(
                     children: [
-                      _buildPaginationBar(state, totalPages),
-                      Expanded(
-                        child: Stack(
-                          children: [
-                            RefreshIndicator(
-                              onRefresh: () async => context
-                                  .read<MOListBloc>()
-                                  .add(const FetchMOList()),
-                              child: Padding(
-                                padding: const EdgeInsets.all(8.0),
-                                child: SingleChildScrollView(
-                                  scrollDirection: Axis.horizontal,
-                                  child: SingleChildScrollView(
-                                    scrollDirection: Axis.vertical,
-                                    child: Row(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: groupedItems.entries.map((
-                                        entry,
-                                      ) {
-                                        final status = entry.key;
-                                        final items = entry.value;
-                                        final color = _getStatusColor(status);
-                                        final statusLabel = _getStatusLabel(
-                                          status,
-                                        );
-
-                                        return Container(
-                                          width: 280,
-                                          margin: const EdgeInsets.all(8),
-                                          padding: const EdgeInsets.all(8),
-                                          decoration: BoxDecoration(
-                                            color: isDark
-                                                ? const Color(0xFF1B1A1A)
-                                                : Colors.grey[100],
-                                            borderRadius: BorderRadius.circular(
-                                              12,
-                                            ),
-                                            border: Border.all(
-                                              color: color.withOpacity(0.3),
-                                            ),
-                                          ),
-                                          child: Column(
-                                            crossAxisAlignment:
-                                                CrossAxisAlignment.start,
-                                            children: [
-                                              SizedBox(
-                                                width: double.infinity,
-                                                child: Container(
-                                                  padding:
-                                                      const EdgeInsets.symmetric(
-                                                        vertical: 8,
-                                                        horizontal: 12,
-                                                      ),
-                                                  decoration: BoxDecoration(
-                                                    color: color.withOpacity(
-                                                      0.15,
-                                                    ),
-                                                    borderRadius:
-                                                        BorderRadius.circular(
-                                                          8,
-                                                        ),
-                                                  ),
-                                                  child: Center(
-                                                    child: Text(
-                                                      statusLabel.toUpperCase(),
-                                                      style: TextStyle(
-                                                        color: color,
-                                                        fontWeight:
-                                                            FontWeight.bold,
-                                                        fontSize: 14,
-                                                      ),
-                                                    ),
-                                                  ),
-                                                ),
-                                              ),
-                                              const SizedBox(height: 8),
-
-                                              ...items.map((item) {
-                                                final rawDate =
-                                                    item['date_start'];
-                                                DateTime parsedDate =
-                                                    DateTime.parse(
-                                                      "${rawDate}Z",
-                                                    ).toLocal();
-                                                String formattedDate =
-                                                    DateFormat(
-                                                      'MM/dd/yyyy HH:mm:ss',
-                                                    ).format(parsedDate);
-                                                String startDate =
-                                                    formattedDate;
-
-                                                return InkWell(
-                                                  onTap: () {
-                                                    Navigator.of(context).push(
-                                                      PageRouteBuilder(
-                                                        pageBuilder:
-                                                            (
-                                                              context,
-                                                              animation,
-                                                              _,
-                                                            ) => MOFormViewPage(
-                                                              moItem: item,
-                                                              refreshMo:
-                                                                  refreshMo,
-                                                            ),
-                                                        transitionDuration:
-                                                            motionProvider
-                                                                .reduceMotion
-                                                            ? Duration.zero
-                                                            : const Duration(
-                                                                milliseconds:
-                                                                    300,
-                                                              ),
-                                                        transitionsBuilder:
-                                                            (
-                                                              context,
-                                                              animation,
-                                                              _,
-                                                              child,
-                                                            ) {
-                                                              return motionProvider
-                                                                      .reduceMotion
-                                                                  ? child
-                                                                  : FadeTransition(
-                                                                      opacity:
-                                                                          animation,
-                                                                      child:
-                                                                          child,
-                                                                    );
-                                                            },
-                                                      ),
-                                                    );
-                                                  },
-                                                  child: SizedBox(
-                                                    width: double.infinity,
-                                                    child: Container(
-                                                      margin:
-                                                          const EdgeInsets.symmetric(
-                                                            vertical: 6,
-                                                          ),
-                                                      padding:
-                                                          const EdgeInsets.all(
-                                                            10,
-                                                          ),
-                                                      decoration: BoxDecoration(
-                                                        color: isDark
-                                                            ? const Color(
-                                                                0xFF2A2A2A,
-                                                              )
-                                                            : Colors.white,
-                                                        borderRadius:
-                                                            BorderRadius.circular(
-                                                              10,
-                                                            ),
-                                                        boxShadow: [
-                                                          BoxShadow(
-                                                            color: Colors.black
-                                                                .withOpacity(
-                                                                  0.05,
-                                                                ),
-                                                            blurRadius: 4,
-                                                            offset:
-                                                                const Offset(
-                                                                  0,
-                                                                  2,
-                                                                ),
-                                                          ),
-                                                        ],
-                                                        border: Border.all(
-                                                          color: color
-                                                              .withOpacity(0.2),
-                                                        ),
-                                                      ),
-                                                      child: Column(
-                                                        crossAxisAlignment:
-                                                            CrossAxisAlignment
-                                                                .start,
-                                                        children: [
-                                                          Text(
-                                                            item['product_id'][1] ??
-                                                                'Unnamed',
-                                                            style: TextStyle(
-                                                              fontWeight:
-                                                                  FontWeight
-                                                                      .bold,
-                                                              fontSize: 13,
-                                                              color: isDark
-                                                                  ? Colors.white
-                                                                  : AppStyle
-                                                                        .primaryColor,
-                                                            ),
-                                                          ),
-                                                          const SizedBox(
-                                                            height: 4,
-                                                          ),
-                                                          Text(
-                                                            "${item['product_qty'] ?? '0'} Units",
-                                                            style: TextStyle(
-                                                              fontSize: 12,
-                                                              fontWeight:
-                                                                  FontWeight
-                                                                      .normal,
-                                                              color: isDark
-                                                                  ? Colors
-                                                                        .white54
-                                                                  : Colors
-                                                                        .black54,
-                                                            ),
-                                                          ),
-                                                          const SizedBox(
-                                                            height: 4,
-                                                          ),
-                                                          Text(
-                                                            "${item['name'] ?? ''}  •  $startDate",
-                                                            style: TextStyle(
-                                                              fontSize: 12,
-                                                              fontWeight:
-                                                                  FontWeight
-                                                                      .normal,
-                                                              color: isDark
-                                                                  ? Colors
-                                                                        .white38
-                                                                  : Colors
-                                                                        .black54,
-                                                            ),
-                                                          ),
-                                                        ],
-                                                      ),
-                                                    ),
-                                                  ),
-                                                );
-                                              }).toList(),
-                                            ],
-                                          ),
-                                        );
-                                      }).toList(),
+                      CustomKanbanBoard<Map<String, dynamic>>(
+                        // Edge to edge: the columns scroll to the screen's
+                        // sides; the first starts in line with the header,
+                        // the last (with its own 12 gap) ends 16 from the
+                        // edge.
+                        padding: const EdgeInsets.only(left: 16, right: 4),
+                        data: state.moItems
+                            .map((e) => Map<String, dynamic>.from(e))
+                            .toList(),
+                        stages: _kanbanStages(state.moItems),
+                        getStageName: (item) =>
+                            _getStatusLabel(item['state'] ?? 'unknown'),
+                        getStageId: (item) =>
+                            (item['state'] ?? 'unknown').toString().hashCode,
+                        headerBuilder: (stageId, stageName, items) {
+                          return Container(
+                            width: CustomKanbanBoard.columnWidth,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 12,
+                            ),
+                            child: Row(
+                              children: [
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 4,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: Colors.black,
+                                    borderRadius: BorderRadius.circular(20),
+                                  ),
+                                  child: Text(
+                                    stageName.length > 30
+                                        ? "${stageName.substring(0, 30)}  ${items.length}"
+                                        : "$stageName  ${items.length}",
+                                    style: const TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w600,
+                                      color: Colors.white,
                                     ),
+                                    overflow: TextOverflow.clip,
                                   ),
                                 ),
-                              ),
+                                const Spacer(),
+                              ],
                             ),
+                          );
+                        },
+                        itemBuilder: (item) {
+                          final rawDate = item['date_start'];
+                          String startDate = '';
+                          if (rawDate != null &&
+                              rawDate.toString().isNotEmpty) {
+                            final parsedDate = DateTime.parse(
+                              "${rawDate}Z",
+                            ).toLocal();
+                            startDate = DateFormat(
+                              'MM/dd/yyyy HH:mm:ss',
+                            ).format(parsedDate);
+                          }
 
-                            Positioned(
-                              bottom: 16,
-                              right: 16,
-                              child: FloatingActionButton(
-                                onPressed: () {
-                                  Navigator.of(context)
-                                      .push(
-                                        PageRouteBuilder(
-                                          pageBuilder:
-                                              (context, animation, _) =>
-                                                  const CreateMOViewPage(),
-                                          transitionDuration:
-                                              motionProvider.reduceMotion
-                                              ? Duration.zero
-                                              : const Duration(
-                                                  milliseconds: 300,
-                                                ),
-                                          transitionsBuilder:
-                                              (context, animation, _, child) {
-                                                return motionProvider
-                                                        .reduceMotion
-                                                    ? child
-                                                    : FadeTransition(
-                                                        opacity: animation,
-                                                        child: child,
-                                                      );
-                                              },
-                                        ),
-                                      )
-                                      .then((result) {
-                                        if (result == true) {
-                                          CustomSnackbar.showSuccess(
-                                            context,
-                                            'Manufacturing Order created successfully!',
-                                          );
-                                        }
-                                      });
-                                },
-                                backgroundColor: isDark
-                                    ? Colors.white
-                                    : AppStyle.primaryColor,
-                                child: Icon(
-                                  HugeIcons.strokeRoundedPlusSign,
-                                  size: 18,
-                                  color: isDark ? Colors.black : Colors.white,
+                          return CustomKanbanTile(
+                            onTap: () {
+                              Navigator.of(context).push(
+                                AppPageRoute(
+                                  reduceMotion: motionProvider.reduceMotion,
+                                  builder: (_) => MOFormViewPage(
+                                    moItem: item,
+                                    refreshMo: refreshMo,
+                                  ),
                                 ),
-                              ),
+                              );
+                            },
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  item['product_id'] is List
+                                      ? (item['product_id'][1]?.toString() ??
+                                            'Unnamed')
+                                      : 'Unnamed',
+                                  style: TextStyle(
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.bold,
+                                    color: isDark ? Colors.white : Colors.black,
+                                  ),
+                                ),
+                                const SizedBox(height: 7),
+                                Text(
+                                  "${item['product_qty'] ?? '0'} Units",
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                    color: isDark
+                                        ? Colors.white70
+                                        : Colors.black45,
+                                  ),
+                                ),
+                                if ((item['name'] ?? '')
+                                    .toString()
+                                    .isNotEmpty) ...[
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    item['name'].toString(),
+                                    style: TextStyle(
+                                      color: isDark
+                                          ? Colors.white70
+                                          : Colors.black87,
+                                    ),
+                                  ),
+                                ],
+                                if (startDate.isNotEmpty) ...[
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    startDate,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: isDark
+                                          ? Colors.white38
+                                          : Colors.black54,
+                                    ),
+                                  ),
+                                ],
+                              ],
                             ),
-                          ],
-                        ),
+                          );
+                        },
+                      ),
+                      Positioned(
+                        bottom: 16,
+                        right: 16,
+                        child: _createMoButton(),
                       ),
                     ],
                   );
                 }
                 if (selectedView == "calendar") {
                   return RefreshIndicator(
-                    onRefresh: () async {
-                      context.read<MOListBloc>().add(const FetchMOList());
-                    },
+                    onRefresh: refreshMo,
                     child: CustomScrollView(
                       physics: const AlwaysScrollableScrollPhysics(),
                       slivers: [
                         SliverToBoxAdapter(
                           child: Padding(
                             padding: const EdgeInsets.all(16.0),
-                            child: Container(
-                              decoration: BoxDecoration(
-                                color: isDark
-                                    ? const Color(0xFF2A2A2A)
-                                    : Colors.white,
-                                borderRadius: BorderRadius.circular(16),
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: isDark
-                                        ? Colors.black26
-                                        : Colors.black.withOpacity(0.08),
-                                    blurRadius: 12,
-                                    offset: const Offset(0, 4),
-                                  ),
-                                ],
-                              ),
-                              child: TableCalendar(
-                                firstDay: DateTime.utc(2020),
-                                lastDay: DateTime.utc(2030, 12, 31),
-                                focusedDay: _focusedDay,
-                                selectedDayPredicate: (day) =>
-                                    isSameDay(_selectedDay, day),
-                                calendarFormat: CalendarFormat.month,
-                                startingDayOfWeek: StartingDayOfWeek.sunday,
-
-                                headerStyle: HeaderStyle(
-                                  titleCentered: true,
-                                  formatButtonVisible: false,
-                                  titleTextStyle: TextStyle(
-                                    fontSize: 20,
-                                    fontWeight: FontWeight.bold,
-                                    color: isDark
-                                        ? Colors.white
-                                        : Colors.black87,
-                                  ),
-                                  leftChevronIcon: Icon(
-                                    Icons.chevron_left,
-                                    color: isDark ? Colors.white70 : null,
-                                  ),
-                                  rightChevronIcon: Icon(
-                                    Icons.chevron_right,
-                                    color: isDark ? Colors.white70 : null,
-                                  ),
-                                ),
-
-                                calendarStyle: CalendarStyle(
-                                  selectedDecoration: BoxDecoration(
-                                    color: AppStyle.primaryColor.withOpacity(
-                                      0.18,
-                                    ),
-                                    shape: BoxShape.circle,
-                                  ),
-                                  selectedTextStyle: const TextStyle(
-                                    color: AppStyle.primaryColor,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                  todayDecoration: BoxDecoration(
-                                    border: Border.all(
-                                      color: Colors.blue.shade200,
-                                      width: 2,
-                                    ),
-                                    shape: BoxShape.circle,
-                                  ),
-                                  todayTextStyle: TextStyle(
-                                    color: isDark
-                                        ? Colors.white
-                                        : Colors.black87,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                  outsideDaysVisible: true,
-                                ),
-
-                                calendarBuilders: CalendarBuilders(
-                                  defaultBuilder: (context, day, focusedDay) {
-                                    final hasEvents = _getEventsForDay(
-                                      day,
-                                    ).isNotEmpty;
-
-                                    return GestureDetector(
-                                      onTap: () {
-                                        setState(() {
-                                          _selectedDay = day;
-                                          _focusedDay = day;
-                                        });
-                                      },
-                                      child: Column(
-                                        mainAxisAlignment:
-                                            MainAxisAlignment.center,
-                                        children: [
-                                          Text(
-                                            '${day.day}',
-                                            style: TextStyle(
-                                              fontSize: 16,
-                                              fontWeight: FontWeight.w600,
-                                              color: isDark
-                                                  ? Colors.white70
-                                                  : Colors.black87,
-                                            ),
-                                          ),
-                                          if (hasEvents) ...[
-                                            const SizedBox(height: 2),
-                                            Container(
-                                              width: 6,
-                                              height: 6,
-                                              decoration: BoxDecoration(
-                                                color: AppStyle.primaryColor,
-                                                shape: BoxShape.circle,
-                                              ),
-                                            ),
-                                          ],
-                                        ],
-                                      ),
-                                    );
-                                  },
-                                ),
-
-                                onDaySelected: (selectedDay, focusedDay) {
-                                  setState(() {
-                                    _selectedDay = selectedDay;
-                                    _focusedDay = focusedDay;
-                                  });
-                                },
-                                onPageChanged: (focusedDay) {
+                            child: MoCalendarCard<MOEvent>(
+                              focusedDay: _focusedDay,
+                              selectedDay: _selectedDay,
+                              eventLoader: _getEventsForDay,
+                              onDaySelected: (selectedDay, focusedDay) {
+                                setState(() {
+                                  _selectedDay = selectedDay;
                                   _focusedDay = focusedDay;
-                                },
-                              ),
+                                });
+                              },
+                              onPageChanged: (focusedDay) {
+                                setState(() => _focusedDay = focusedDay);
+                              },
                             ),
                           ),
                         ),
                         if (_selectedDay != null) ...[
                           SliverToBoxAdapter(
                             child: Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 16),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                              ),
                               child: Container(
                                 padding: const EdgeInsets.all(16),
                                 decoration: BoxDecoration(
@@ -2127,7 +1070,9 @@ class MOListViewState extends State<MOListView> {
                                   boxShadow: [
                                     if (!isDark)
                                       BoxShadow(
-                                        color: Colors.grey.withOpacity(0.2),
+                                        color: Colors.grey.withValues(
+                                          alpha: 0.2,
+                                        ),
                                         blurRadius: 8,
                                         offset: const Offset(0, 4),
                                       ),
@@ -2140,17 +1085,17 @@ class MOListViewState extends State<MOListView> {
                                       height: 40,
                                       decoration: BoxDecoration(
                                         color: isDark
-                                            ? Colors.white.withOpacity(0.6)
-                                            : AppStyle.primaryColor.withOpacity(
-                                                0.1,
+                                            ? Colors.white.withValues(
+                                                alpha: 0.6,
+                                              )
+                                            : AppStyle.primaryColor.withValues(
+                                                alpha: 0.1,
                                               ),
                                         borderRadius: BorderRadius.circular(12),
                                       ),
                                       child: Icon(
                                         HugeIcons.strokeRoundedCalendar03,
-                                        color: isDark
-                                            ? Colors.white
-                                            : AppStyle.primaryColor,
+                                        color: AppStyle.primaryColor,
                                       ),
                                     ),
                                     const SizedBox(width: 12),
@@ -2198,7 +1143,9 @@ class MOListViewState extends State<MOListView> {
                         ] else ...[
                           SliverToBoxAdapter(
                             child: Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 16),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                              ),
                               child: Container(
                                 padding: const EdgeInsets.all(16),
                                 decoration: BoxDecoration(
@@ -2209,7 +1156,9 @@ class MOListViewState extends State<MOListView> {
                                   boxShadow: [
                                     if (!isDark)
                                       BoxShadow(
-                                        color: Colors.grey.withOpacity(0.2),
+                                        color: Colors.grey.withValues(
+                                          alpha: 0.2,
+                                        ),
                                         blurRadius: 8,
                                         offset: const Offset(0, 4),
                                       ),
@@ -2222,17 +1171,17 @@ class MOListViewState extends State<MOListView> {
                                       height: 40,
                                       decoration: BoxDecoration(
                                         color: isDark
-                                            ? Colors.white.withOpacity(0.6)
-                                            : AppStyle.primaryColor.withOpacity(
-                                                0.1,
+                                            ? Colors.white.withValues(
+                                                alpha: 0.6,
+                                              )
+                                            : AppStyle.primaryColor.withValues(
+                                                alpha: 0.1,
                                               ),
                                         borderRadius: BorderRadius.circular(12),
                                       ),
                                       child: Icon(
                                         HugeIcons.strokeRoundedCalendar03,
-                                        color: isDark
-                                            ? Colors.white
-                                            : AppStyle.primaryColor,
+                                        color: AppStyle.primaryColor,
                                       ),
                                     ),
                                     const SizedBox(width: 12),
@@ -2272,9 +1221,7 @@ class MOListViewState extends State<MOListView> {
                             ),
                           ),
                         ],
-                        SliverToBoxAdapter(
-                          child: SizedBox(height: 8),
-                        ),
+                        SliverToBoxAdapter(child: SizedBox(height: 8)),
                         if (_selectedDay != null)
                           SliverList(
                             delegate: SliverChildBuilderDelegate((
@@ -2286,11 +1233,8 @@ class MOListViewState extends State<MOListView> {
                               )[index];
 
                               final timeStr =
-                                  (event.startTime != null &&
-                                      event.endTime != null)
-                                  ? '${DateFormat('hh:mm a').format(event.startTime!)}'
-                                        ' - ${DateFormat('hh:mm a').format(event.endTime!)}'
-                                  : '';
+                                  '${DateFormat('hh:mm a').format(event.startTime)}'
+                                  ' - ${DateFormat('hh:mm a').format(event.endTime)}';
 
                               final item = event.notes != null
                                   ? Map<String, dynamic>.from(
@@ -2302,7 +1246,10 @@ class MOListViewState extends State<MOListView> {
                                   item['code'] ?? event.subject ?? 'MO Item';
 
                               return Padding(
-                                padding: const EdgeInsets.symmetric(horizontal: 16,vertical: 8),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 16,
+                                  vertical: 8,
+                                ),
                                 child: Container(
                                   decoration: BoxDecoration(
                                     color: isDark
@@ -2313,7 +1260,9 @@ class MOListViewState extends State<MOListView> {
                                       BoxShadow(
                                         color: isDark
                                             ? Colors.black26
-                                            : Colors.black.withOpacity(0.08),
+                                            : Colors.black.withValues(
+                                                alpha: 0.08,
+                                              ),
                                         blurRadius: 12,
                                         offset: const Offset(0, 4),
                                       ),
@@ -2353,43 +1302,13 @@ class MOListViewState extends State<MOListView> {
                                           onEdit: () {
                                             Navigator.pop(context);
                                             Navigator.of(context).push(
-                                              PageRouteBuilder(
-                                                pageBuilder:
-                                                    (
-                                                      context,
-                                                      animation,
-                                                      secondaryAnimation,
-                                                    ) => MOFormViewPage(
-                                                      moItem: item,
-                                                    ),
-                                                transitionDuration:
-                                                    motionProvider.reduceMotion
-                                                    ? Duration.zero
-                                                    : const Duration(
-                                                        milliseconds: 300,
-                                                      ),
-                                                reverseTransitionDuration:
-                                                    motionProvider.reduceMotion
-                                                    ? Duration.zero
-                                                    : const Duration(
-                                                        milliseconds: 300,
-                                                      ),
-                                                transitionsBuilder:
-                                                    (
-                                                      context,
-                                                      animation,
-                                                      secondaryAnimation,
-                                                      child,
-                                                    ) {
-                                                      if (motionProvider
-                                                          .reduceMotion) {
-                                                        return child;
-                                                      }
-                                                      return FadeTransition(
-                                                        opacity: animation,
-                                                        child: child,
-                                                      );
-                                                    },
+                                              AppPageRoute(
+                                                reduceMotion:
+                                                    motionProvider.reduceMotion,
+                                                builder: (_) => MOFormViewPage(
+                                                  moItem: item,
+                                                  refreshMo: refreshMo,
+                                                ),
                                               ),
                                             );
                                           },
@@ -2425,8 +1344,7 @@ class MOListViewState extends State<MOListView> {
                   return Padding(
                     padding: const EdgeInsets.all(8.0),
                     child: RefreshIndicator(
-                      onRefresh: () async =>
-                          context.read<MOListBloc>().add(const FetchMOList()),
+                      onRefresh: refreshMo,
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
@@ -2452,7 +1370,9 @@ class MOListViewState extends State<MOListView> {
                                     isExpanded: false,
                                     value: _selectedFilter,
                                     style: TextStyle(
-                                      color: isDark ? Colors.white : Colors.black,
+                                      color: isDark
+                                          ? Colors.white
+                                          : Colors.black,
                                       fontSize: 13,
                                     ),
                                     buttonStyleData: const ButtonStyleData(
@@ -2463,7 +1383,10 @@ class MOListViewState extends State<MOListView> {
                                       ),
                                     ),
                                     iconStyleData: const IconStyleData(
-                                      icon: Icon(Icons.keyboard_arrow_down, size: 16),
+                                      icon: Icon(
+                                        Icons.keyboard_arrow_down,
+                                        size: 16,
+                                      ),
                                       iconSize: 16,
                                     ),
 
@@ -2471,7 +1394,9 @@ class MOListViewState extends State<MOListView> {
                                       maxHeight: 200,
                                       decoration: BoxDecoration(
                                         borderRadius: BorderRadius.circular(8),
-                                        color: isDark ? Colors.grey[900] : Colors.white,
+                                        color: isDark
+                                            ? Colors.grey[900]
+                                            : Colors.white,
                                       ),
                                     ),
 
@@ -2544,7 +1469,7 @@ class MOListViewState extends State<MOListView> {
                                 boxShadow: [
                                   if (!isDark)
                                     BoxShadow(
-                                      color: Colors.grey.withOpacity(0.1),
+                                      color: Colors.grey.withValues(alpha: 0.1),
                                       spreadRadius: 1,
                                       blurRadius: 2,
                                       offset: const Offset(0, 1),
@@ -2637,15 +1562,13 @@ class MOListViewState extends State<MOListView> {
     int roundedMaxY,
   ) {
     final barGroups = monthQty.entries.map((e) {
-      final isDark = Theme.of(context).brightness == Brightness.dark;
-
       return BarChartGroupData(
         x: e.key,
         barRods: [
           BarChartRodData(
             fromY: 0,
             toY: e.value.toDouble(),
-            color: isDark ? Colors.white : AppStyle.primaryColor,
+            color: AppStyle.primaryColor,
             width: 30,
             borderRadius: const BorderRadius.vertical(
               top: Radius.circular(6),
@@ -2691,8 +1614,8 @@ class MOListViewState extends State<MOListView> {
               horizontalInterval: stepSize.toDouble(),
               getDrawingHorizontalLine: (value) => FlLine(
                 color: isDark
-                    ? Colors.grey.shade700.withOpacity(0.5)
-                    : Colors.grey.shade400.withOpacity(0.7),
+                    ? Colors.grey.shade700.withValues(alpha: 0.5)
+                    : Colors.grey.shade400.withValues(alpha: 0.7),
                 strokeWidth: 1.0,
                 dashArray: [7, 5],
               ),
@@ -2765,7 +1688,7 @@ class MOListViewState extends State<MOListView> {
               LineChartBarData(
                 spots: lineSpots,
                 isCurved: true,
-                color: isDark ? Colors.white : AppStyle.primaryColor,
+                color: AppStyle.primaryColor,
                 barWidth: 3,
               ),
             ],
@@ -2776,8 +1699,8 @@ class MOListViewState extends State<MOListView> {
               horizontalInterval: stepSize.toDouble(),
               getDrawingHorizontalLine: (value) => FlLine(
                 color: isDark
-                    ? Colors.grey.shade700.withOpacity(0.5)
-                    : Colors.grey.shade400.withOpacity(0.7),
+                    ? Colors.grey.shade700.withValues(alpha: 0.5)
+                    : Colors.grey.shade400.withValues(alpha: 0.7),
                 strokeWidth: 1.0,
                 dashArray: [7, 5],
               ),

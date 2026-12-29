@@ -4,7 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:flutter/services.dart' show rootBundle, Uint8List;
-import 'package:flutter/rendering.dart';
+import '../../../../WorkOrders/service/work_order_state_labels.dart';
+import '../../../../core/security/app_lock.dart';
 import '../../../../shared/widgets/snackbar.dart';
 import '../models/mo_work_order.dart';
 import '../models/stock_move.dart';
@@ -76,8 +77,18 @@ class PdfGenerator {
   }
 
   /// Returns display text and color for work order (operation) status
+  ///
+  /// Odoo 19 replaced `pending` and `waiting` with a single `blocked`.
   StateInfo getOperationStatusInfo(String? status) {
+    final info = _operationStatusInfo(status);
+    // The server's own name for the state ("To Do", not "Ready", on Odoo 19/20).
+    return StateInfo(WorkOrderStateLabels.text(status, info.text), info.color);
+  }
+
+  StateInfo _operationStatusInfo(String? status) {
     switch ((status ?? '').toLowerCase()) {
+      case 'blocked':
+        return StateInfo('Blocked', Colors.amber);
       case 'pending':
         return StateInfo('Waiting for another WO', Colors.teal);
       case 'waiting':
@@ -159,12 +170,13 @@ class PdfGenerator {
       await odooMoService.initializeClient();
       List<Map<String, dynamic>> materialsData = [];
 
-      for (var product in moveProducts) {
-        List<dynamic> productDetails = await odooMoService.loadProductDetails(
-          product.productId?[0],
-        );
+      // The cost of every component, in one request.
+      final unitCosts = await odooMoService.loadUnitCosts([
+        for (final product in moveProducts) product.productId?[0] as int?,
+      ]);
 
-        double unitCost = productDetails[0]['standard_price'] ?? 0.0;
+      for (var product in moveProducts) {
+        double unitCost = unitCosts[product.productId?[0]] ?? 0.0;
         double moCost =
             (product.availability != null && product.availability! > 0)
             ? product.availability! * unitCost
@@ -223,7 +235,7 @@ class PdfGenerator {
               style: pw.TextStyle(font: boldFont, fontSize: 16),
             ),
             pw.SizedBox(height: 8),
-            pw.Table.fromTextArray(
+            pw.TableHelper.fromTextArray(
               headers: [
                 'Description',
                 'Quantity',
@@ -280,7 +292,6 @@ class PdfGenerator {
               },
               children: [
                 // Table header
-
                 pw.TableRow(
                   decoration: pw.BoxDecoration(color: PdfColors.deepPurple),
                   children: [
@@ -360,7 +371,7 @@ class PdfGenerator {
                       pw.Padding(
                         padding: const pw.EdgeInsets.all(6),
                         child: pw.Text(
-                          operation.formattedDuration ?? '0:00',
+                          operation.formattedDuration,
                           style: baseTextStyle,
                         ),
                       ),
@@ -368,13 +379,13 @@ class PdfGenerator {
                       pw.Padding(
                         padding: const pw.EdgeInsets.all(6),
                         child: pw.Text(
-                          (operation.costs_hour?.toStringAsFixed(2) ?? '0.00'),
+                          (operation.costsHour?.toStringAsFixed(2) ?? '0.00'),
                           style: baseTextStyle,
                         ),
                       ),
                     ],
                   );
-                }).toList(),
+                }),
               ],
             ),
 
@@ -391,6 +402,7 @@ class PdfGenerator {
       final pdfBytes = await pdf.save();
       await savePdfToUserSelectedLocation(pdfBytes);
     } catch (e) {
+      if (!context.mounted) return;
       CustomSnackbar.showError(context, "Failed to generate PDF");
     }
   }
@@ -400,16 +412,20 @@ class PdfGenerator {
   /// Shows success/error snackbar based on result.
   Future<void> savePdfToUserSelectedLocation(Uint8List pdfBytes) async {
     try {
-      await FilePicker.platform.saveFile(
-        dialogTitle: "Save PDF",
-        fileName: "MO_Overview_${DateTime.now().millisecondsSinceEpoch}.pdf",
-        bytes: pdfBytes,
-        type: FileType.custom,
-        allowedExtensions: ['pdf'],
+      await AppLock.errand(
+        () => FilePicker.platform.saveFile(
+          dialogTitle: "Save PDF",
+          fileName: "MO_Overview_${DateTime.now().millisecondsSinceEpoch}.pdf",
+          bytes: pdfBytes,
+          type: FileType.custom,
+          allowedExtensions: ['pdf'],
+        ),
       );
 
+      if (!context.mounted) return;
       CustomSnackbar.showSuccess(context, "PDF saved successfully");
     } catch (e) {
+      if (!context.mounted) return;
       CustomSnackbar.showError(context, "Failed to save PDF");
     }
   }
@@ -424,5 +440,5 @@ class StateInfo {
 
 /// Converts Flutter `Color` to `pdf` package `PdfColor`
 PdfColor toPdfColor(Color color) {
-  return PdfColor.fromInt(color.value);
+  return PdfColor.fromInt(color.toARGB32());
 }

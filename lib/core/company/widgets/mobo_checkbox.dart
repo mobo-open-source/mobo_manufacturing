@@ -45,7 +45,6 @@ class _MoboCheckboxState extends State<MoboCheckbox> {
 
     /// Checkbox disabled when no change handler provided.
     final isDisabled = widget.onChanged == null;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return MouseRegion(
       /// Enables hover visual feedback (mainly web / desktop)
@@ -63,29 +62,22 @@ class _MoboCheckboxState extends State<MoboCheckbox> {
             borderRadius: BorderRadius.circular(widget.radius),
 
             /// Border adapts to theme
-            border: Border.all(
-              color: isDark ? Colors.white : primary,
-              width: 2,
-            ),
+            border: Border.all(color: primary, width: 2),
 
             /// Background logic:
             /// • Selected → filled
             /// • Hover → light fill preview
             /// • Default → transparent
             color: widget.value
-                ? (isDark ? Colors.white : primary)
+                ? (primary)
                 : (_hovering
-                      ? (isDark ? Colors.white : primary.withOpacity(0.10))
+                      ? (primary.withValues(alpha: 0.10))
                       : Colors.transparent),
           ),
 
           /// Show check icon only when selected
           child: widget.value
-              ? Icon(
-                  Icons.check_rounded,
-                  size: 14,
-                  color: isDark ? Colors.black : Colors.white,
-                )
+              ? Icon(Icons.check_rounded, size: 14, color: Colors.white)
               : null,
         ),
       ),
