@@ -1,16 +1,15 @@
 import 'dart:io';
 
-import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_switch/flutter_switch.dart';
+import '../../core/security/trusted_certificates_tile.dart';
+import '../../shared/widgets/mobo/mobo_toggle.dart';
 import 'package:hugeicons/hugeicons.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
-import 'package:local_auth/local_auth.dart';
 
 import '../../LoginPage/services/storage_service.dart';
+import '../../core/security/biometric_service.dart';
 import '../../core/providers/motion_provider.dart';
 import '../../core/providers/theme_provider.dart';
 import '../../globals.dart';
@@ -18,6 +17,8 @@ import '../../shared/widgets/snackbar.dart';
 import '../services/setting_service.dart';
 import '../services/settings_storage_service.dart';
 import '../widgets/app_web.dart';
+import '../../shared/utils/odoo_error.dart';
+import '../../shared/widgets/safe_scaffold.dart';
 
 /// Main settings screen of the application.
 ///
@@ -69,7 +70,11 @@ class _SettingsPageState extends State<SettingsPage> {
   int? userId;
 
   bool _biometricEnabled = false;
-  final LocalAuthentication _auth = LocalAuthentication();
+  final BiometricService _biometrics = BiometricService();
+
+  /// What opens the App Lock on this device ("Face ID", "your fingerprint"…),
+  /// null when only the device passcode can.
+  String? _biometricLabel;
 
   @override
   void initState() {
@@ -90,58 +95,52 @@ class _SettingsPageState extends State<SettingsPage> {
     });
   }
 
-  /// Loads whether biometric authentication is enabled from SharedPreferences.
+  /// Loads whether App Lock is switched on.
   Future<void> _loadBiometricPreference() async {
-    final prefs = await SharedPreferences.getInstance();
+    final enabled = await _biometrics.isEnabled();
+    final label = await _biometrics.biometricLabel();
+    if (!mounted) return;
     setState(() {
-      _biometricEnabled = prefs.getBool('biometricEnabled') ?? false;
+      _biometricEnabled = enabled;
+      _biometricLabel = label;
     });
   }
 
-  /// Toggles biometric app lock.
-  /// Performs device capability check + authentication when enabling.
+  /// Switches App Lock on or off.
+  ///
+  /// Turning it on checks the device can do biometrics at all (and not only
+  /// weak ones), then makes the user pass the prompt once; the switch only
+  /// flips when that succeeds. Every outcome is reported.
   Future<void> _toggleBiometric(bool value) async {
-    final prefs = await SharedPreferences.getInstance();
-
-    if (value) {
-      bool canCheck = await _auth.canCheckBiometrics;
-      bool isSupported = await _auth.isDeviceSupported();
-      if (canCheck || isSupported) {
-        bool authenticated = await _auth.authenticate(
-          localizedReason: 'Enable biometric authentication',
-          options: const AuthenticationOptions(
-            biometricOnly: true,
-            stickyAuth: true,
-          ),
-        );
-
-        if (authenticated) {
-          setState(() => _biometricEnabled = true);
-          await prefs.setBool('biometricEnabled', true);
-        }
-      } else {
-        CustomSnackbar.showError(
-          context,
-          'Biometric authentication not supported on this device.',
-        );
-        setState(() => _biometricEnabled = false);
-        await prefs.setBool('biometricEnabled', false);
-      }
-    } else {
+    if (!value) {
+      await _biometrics.disable();
+      if (!mounted) return;
       setState(() => _biometricEnabled = false);
-      await prefs.setBool('biometricEnabled', false);
+      CustomSnackbar.showInfo(context, 'App Lock disabled.');
+      return;
     }
 
-    if (mounted) {
-      _biometricEnabled
-          ? CustomSnackbar.showSuccess(
-              context,
-              'Biometric authentication enabled.',
-            )
-          : CustomSnackbar.showError(
-              context,
-              'Biometric authentication disabled.',
-            );
+    final result = await _biometrics.enable();
+    if (!mounted) return;
+    setState(() => _biometricEnabled = result == BiometricEnableResult.enabled);
+    switch (result) {
+      case BiometricEnableResult.enabled:
+        CustomSnackbar.showSuccess(context, 'App Lock enabled.');
+      case BiometricEnableResult.unsupported:
+        CustomSnackbar.showInfo(
+          context,
+          'Set a fingerprint, PIN, pattern or password on this device to use '
+          'App Lock.',
+        );
+      case BiometricEnableResult.weakOnly:
+        CustomSnackbar.showInfo(
+          context,
+          'Biometric not supported on this device (face/fingerprint unlock not allowed).',
+        );
+      case BiometricEnableResult.failed:
+        CustomSnackbar.showError(context, 'Authentication failed.');
+      case BiometricEnableResult.error:
+        CustomSnackbar.showError(context, 'Authentication error occurred.');
     }
   }
 
@@ -212,7 +211,9 @@ class _SettingsPageState extends State<SettingsPage> {
     }
     try {
       await file.delete();
-    } catch (_) {}
+    } catch (_) {
+      // In use or already gone: the rest of the cache is still cleared.
+    }
   }
 
   /// Loads all user-specific feature toggles from persistent storage.
@@ -259,7 +260,7 @@ class _SettingsPageState extends State<SettingsPage> {
         .toSet()
         .map((e) => {currencyDisplayKey: e})
         .toList();
-    return Scaffold(
+    return SafeScaffold(
       backgroundColor: isDark ? Colors.grey[900] : Colors.grey[50],
       appBar: AppBar(
         backgroundColor: isDark ? Colors.grey[900] : Colors.grey[50],
@@ -296,8 +297,8 @@ class _SettingsPageState extends State<SettingsPage> {
               boxShadow: [
                 BoxShadow(
                   color: isDark
-                      ? Colors.black.withOpacity(0.18)
-                      : Colors.black.withOpacity(0.06),
+                      ? Colors.black.withValues(alpha: 0.18)
+                      : Colors.black.withValues(alpha: 0.06),
                   blurRadius: 12,
                   offset: const Offset(0, 4),
                 ),
@@ -321,7 +322,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     children: [
                       Icon(
                         Icons.dark_mode_outlined,
-                        color: isDark ? Colors.grey[400] : Colors.grey[600],
+                        color: isDark ? Colors.grey[400] : Colors.black,
                       ),
                       const SizedBox(width: 12),
                       Expanded(
@@ -348,102 +349,15 @@ class _SettingsPageState extends State<SettingsPage> {
                           ],
                         ),
                       ),
-                      FlutterSwitch(
-                        width: 60,
-                        activeColor: isDark
-                            ? Colors.grey[400]!
-                            : const Color(0xFFC03355),
-                        inactiveColor: isDark ? Colors.black : Colors.white,
+                      MoboToggle(
                         value: isDark,
-                        onToggle: (value) async {
+                        onChanged: (value) async {
                           themeProvider.toggleTheme();
                           await settingsStorageService.setBool(
                             'darkMode',
                             value,
                           );
                         },
-                        activeToggleColor: isDark ? Colors.black : Colors.white,
-                        inactiveToggleColor: isDark
-                            ? Colors.grey[400]!
-                            : const Color(0xFFC03355),
-                        showOnOff: false,
-                        switchBorder: Border.all(
-                          color: isDark
-                              ? Colors.grey[400]!
-                              : const Color(0xFFC03355),
-                          width: 1.5,
-                        ),
-                        borderRadius: 30.0,
-                      ),
-                    ],
-                  ),
-                ),
-
-                Padding(
-                  padding: const EdgeInsets.all(8.0),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.center,
-                    children: [
-                      Icon(
-                        Icons.visibility_off,
-                        color: isDark ? Colors.grey[400] : Colors.grey[600],
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'Reduce Motion',
-                              style: TextStyle(
-                                fontWeight: FontWeight.normal,
-                                fontSize: 15,
-                                color: isDark ? Colors.white : Colors.black,
-                              ),
-                            ),
-                            Text(
-                              'Minimize animations and motion effect',
-                              style: TextStyle(
-                                fontWeight: FontWeight.normal,
-                                color: isDark
-                                    ? Colors.grey[400]!
-                                    : Colors.grey[600]!,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      FlutterSwitch(
-                        width: 60,
-                        activeColor: isDark
-                            ? Colors.grey[400]!
-                            : const Color(0xFFC03355),
-                        inactiveColor: isDark ? Colors.black : Colors.white,
-                        value: Provider.of<MotionProvider>(
-                          context,
-                        ).reduceMotion,
-                        onToggle: (val) async {
-                          Provider.of<MotionProvider>(
-                            context,
-                            listen: false,
-                          ).setReduceMotion(val);
-                          await settingsStorageService.setBool(
-                            'reduceMotion',
-                            val,
-                          );
-                        },
-                        activeToggleColor: isDark ? Colors.black : Colors.white,
-                        inactiveToggleColor: isDark
-                            ? Colors.grey[400]!
-                            : const Color(0xFFC03355),
-                        showOnOff: false,
-                        switchBorder: Border.all(
-                          color: isDark
-                              ? Colors.grey[400]!
-                              : const Color(0xFFC03355).withOpacity(0.7),
-                          width: 1.5,
-                        ),
-                        borderRadius: 30.0,
                       ),
                     ],
                   ),
@@ -464,8 +378,8 @@ class _SettingsPageState extends State<SettingsPage> {
               boxShadow: [
                 BoxShadow(
                   color: isDark
-                      ? Colors.black.withOpacity(0.18)
-                      : Colors.black.withOpacity(0.06),
+                      ? Colors.black.withValues(alpha: 0.18)
+                      : Colors.black.withValues(alpha: 0.06),
                   blurRadius: 12,
                   offset: const Offset(0, 4),
                 ),
@@ -489,7 +403,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     children: [
                       Icon(
                         HugeIcons.strokeRoundedFingerprintScan,
-                        color: isDark ? Colors.grey[400] : Colors.grey[600],
+                        color: isDark ? Colors.grey[400] : Colors.black,
                       ),
                       const SizedBox(width: 12),
                       Expanded(
@@ -505,7 +419,10 @@ class _SettingsPageState extends State<SettingsPage> {
                               ),
                             ),
                             Text(
-                              'Enable biometric lock to keep your app secure.',
+                              _biometricLabel == null
+                                  ? 'Unlock the app with the device passcode.'
+                                  : 'Unlock the app with $_biometricLabel or '
+                                        'the device passcode.',
                               softWrap: true,
                               overflow: TextOverflow.visible,
                               style: TextStyle(
@@ -519,28 +436,11 @@ class _SettingsPageState extends State<SettingsPage> {
                         ),
                       ),
                       SizedBox(width: 10),
-                      FlutterSwitch(
-                        width: 60,
-                        activeColor: isDark
-                            ? Colors.grey[400]!
-                            : const Color(0xFFC03355),
-                        inactiveColor: isDark ? Colors.black : Colors.white,
+                      MoboToggle(
                         value: _biometricEnabled,
-                        onToggle: (val) async {
+                        onChanged: (val) async {
                           await _toggleBiometric(val);
                         },
-                        activeToggleColor: isDark ? Colors.black : Colors.white,
-                        inactiveToggleColor: isDark
-                            ? Colors.grey[400]!
-                            : const Color(0xFFC03355),
-                        showOnOff: false,
-                        switchBorder: Border.all(
-                          color: isDark
-                              ? Colors.grey[400]!
-                              : const Color(0xFFC03355).withOpacity(0.7),
-                          width: 1.5,
-                        ),
-                        borderRadius: 30.0,
                       ),
                     ],
                   ),
@@ -561,8 +461,8 @@ class _SettingsPageState extends State<SettingsPage> {
               boxShadow: [
                 BoxShadow(
                   color: isDark
-                      ? Colors.black.withOpacity(0.18)
-                      : Colors.black.withOpacity(0.06),
+                      ? Colors.black.withValues(alpha: 0.18)
+                      : Colors.black.withValues(alpha: 0.06),
                   blurRadius: 12,
                   offset: const Offset(0, 4),
                 ),
@@ -586,7 +486,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     IconButton(
                       icon: Icon(
                         Icons.refresh,
-                        color: isDark ? Colors.grey[300] : Colors.grey[600],
+                        color: isDark ? Colors.grey[300] : Colors.black,
                         size: 20,
                       ),
                       onPressed: () async {
@@ -594,6 +494,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         try {
                           final settingService = SettingService();
                           await loadLanguageAndRegion(settingService);
+                          if (!context.mounted) return;
                           setState(() {
                             language =
                                 settingsStorageService.getString('language') ??
@@ -610,12 +511,15 @@ class _SettingsPageState extends State<SettingsPage> {
                             'Language & Region refreshed',
                           );
                         } catch (e) {
+                          if (!context.mounted) return;
                           CustomSnackbar.showError(
                             context,
                             "Something went wrong please try again later",
                           );
                         } finally {
-                          setState(() => isLanguageLoading = false);
+                          if (mounted) {
+                            setState(() => isLanguageLoading = false);
+                          }
                         }
                       },
                     ),
@@ -637,32 +541,30 @@ class _SettingsPageState extends State<SettingsPage> {
                           orElse: () => {},
                         );
 
-                        if (selectedLang != null) {
-                          final selectedCode = selectedLang['code'];
-                          setState(() => language = selectedName);
-                          await settingsStorageService.setString(
-                            'language',
-                            selectedName,
-                          );
+                        final selectedCode = selectedLang['code'];
+                        setState(() => language = selectedName);
+                        await settingsStorageService.setString(
+                          'language',
+                          selectedName,
+                        );
 
-                          final updatedValue = {
-                            'lang': selectedCode,
-                            'tz': timezone,
-                          };
-                          final settingService = SettingService();
-                          await settingService.updateLanguage(
-                            userId!,
-                            updatedValue,
+                        final updatedValue = {
+                          'lang': selectedCode,
+                          'tz': timezone,
+                        };
+                        final settingService = SettingService();
+                        await settingService.updateLanguage(
+                          userId!,
+                          updatedValue,
+                        );
+                        if (context.mounted) {
+                          CustomSnackbar.showSuccess(
+                            context,
+                            'Language updated successfully',
                           );
-                          if (mounted) {
-                            CustomSnackbar.showSuccess(
-                              context,
-                              'Language updated successfully',
-                            );
-                          }
                         }
                       } catch (e) {
-                        if (mounted) {
+                        if (context.mounted) {
                           CustomSnackbar.showError(
                             context,
                             'Failed to update language. Please try again later.',
@@ -689,14 +591,14 @@ class _SettingsPageState extends State<SettingsPage> {
                           selected,
                         );
 
-                        if (mounted) {
+                        if (context.mounted) {
                           CustomSnackbar.showSuccess(
                             context,
                             'Currency updated successfully',
                           );
                         }
                       } catch (e) {
-                        if (mounted) {
+                        if (context.mounted) {
                           CustomSnackbar.showError(
                             context,
                             'Failed to update currency. Please try again later.',
@@ -722,33 +624,31 @@ class _SettingsPageState extends State<SettingsPage> {
                           orElse: () => {},
                         );
 
-                        if (selectedTz != null) {
-                          final selectedCode = selectedTz['code'];
-                          setState(() => timezone = selectedName);
-                          await settingsStorageService.setString(
-                            'timezone',
-                            selectedName,
-                          );
+                        final selectedCode = selectedTz['code'];
+                        setState(() => timezone = selectedName);
+                        await settingsStorageService.setString(
+                          'timezone',
+                          selectedName,
+                        );
 
-                          final updatedValue = {
-                            'lang': languageCode,
-                            'tz': selectedCode,
-                          };
-                          final settingService = SettingService();
+                        final updatedValue = {
+                          'lang': languageCode,
+                          'tz': selectedCode,
+                        };
+                        final settingService = SettingService();
 
-                          await settingService.updateLanguage(
-                            userId!,
-                            updatedValue,
+                        await settingService.updateLanguage(
+                          userId!,
+                          updatedValue,
+                        );
+                        if (context.mounted) {
+                          CustomSnackbar.showSuccess(
+                            context,
+                            'Timezone updated successfully',
                           );
-                          if (mounted) {
-                            CustomSnackbar.showSuccess(
-                              context,
-                              'Timezone updated successfully',
-                            );
-                          }
                         }
                       } catch (e) {
-                        if (mounted) {
+                        if (context.mounted) {
                           CustomSnackbar.showError(
                             context,
                             'Failed to update language. Please try again later.',
@@ -758,83 +658,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     }
                   },
                 ),
-              ],
-            ),
-          ),
-
-          // ──────────────────────────────────────────────
-          // Data & Storage Section
-          // ──────────────────────────────────────────────
-          Container(
-            padding: const EdgeInsets.all(16),
-            margin: const EdgeInsets.only(bottom: 24),
-            decoration: BoxDecoration(
-              color: isDark ? Colors.grey[850] : Colors.white,
-              borderRadius: BorderRadius.circular(16),
-              boxShadow: [
-                BoxShadow(
-                  color: isDark
-                      ? Colors.black.withOpacity(0.18)
-                      : Colors.black.withOpacity(0.06),
-                  blurRadius: 12,
-                  offset: const Offset(0, 4),
-                ),
-              ],
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'Data & Storage',
-                  style: TextStyle(
-                    fontWeight: FontWeight.w600,
-                    fontSize: 18,
-                    color: isDark ? Colors.white : Colors.black,
-                  ),
-                ),
-                ListTile(
-                  leading: Icon(
-                    Icons.delete_sweep_outlined,
-                    color: isDark ? Colors.grey[400] : Colors.grey[600],
-                  ),
-                  title: Text(
-                    'Clear Cache',
-                    style: TextStyle(
-                      fontWeight: FontWeight.normal,
-                      fontSize: 15,
-                      color: isDark ? Colors.white : Colors.black,
-                    ),
-                  ),
-                  subtitle: FutureBuilder<int>(
-                    future: getCacheSize(),
-                    builder: (context, snapshot) {
-                      if (!snapshot.hasData) return Text('Calculating...');
-                      final sizeInMB = (snapshot.data! / (1024 * 1024))
-                          .toStringAsFixed(2);
-                      return Text(
-                        sizeInMB == '0.00'
-                            ? 'No cache data'
-                            : '$sizeInMB MB • Free up space by clearing temporary data',
-                        style: TextStyle(
-                          fontWeight: FontWeight.normal,
-                          color: isDark ? Colors.grey[400]! : Colors.grey[600]!,
-                        ),
-                      );
-                    },
-                  ),
-                  onTap: () async {
-                    await clearCache();
-                    setState(() {});
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text('Cache cleared successfully'),
-                        backgroundColor: Colors.green,
-                        behavior: SnackBarBehavior.floating,
-                        duration: Duration(seconds: 3),
-                      ),
-                    );
-                  },
-                ),
+                const TrustedCertificatesTile(),
               ],
             ),
           ),
@@ -851,8 +675,8 @@ class _SettingsPageState extends State<SettingsPage> {
               boxShadow: [
                 BoxShadow(
                   color: isDark
-                      ? Colors.black.withOpacity(0.18)
-                      : Colors.black.withOpacity(0.06),
+                      ? Colors.black.withValues(alpha: 0.18)
+                      : Colors.black.withValues(alpha: 0.06),
                   blurRadius: 12,
                   offset: const Offset(0, 4),
                 ),
@@ -872,7 +696,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 ListTile(
                   leading: Icon(
                     HugeIcons.strokeRoundedHelpCircle,
-                    color: isDark ? Colors.grey[400] : Colors.grey[600],
+                    color: isDark ? Colors.grey[400] : Colors.black,
                   ),
                   title: Text(
                     'Odoo Help Center',
@@ -894,7 +718,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 ListTile(
                   leading: Icon(
                     HugeIcons.strokeRoundedCustomerSupport,
-                    color: isDark ? Colors.grey[400] : Colors.grey[600],
+                    color: isDark ? Colors.grey[400] : Colors.black,
                   ),
                   title: Text(
                     'Odoo Support',
@@ -916,7 +740,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 ListTile(
                   leading: Icon(
                     HugeIcons.strokeRoundedUserGroup,
-                    color: isDark ? Colors.grey[400] : Colors.grey[600],
+                    color: isDark ? Colors.grey[400] : Colors.black,
                   ),
                   title: Text(
                     'Odoo Community Forum',
@@ -951,8 +775,8 @@ class _SettingsPageState extends State<SettingsPage> {
               boxShadow: [
                 BoxShadow(
                   color: isDark
-                      ? Colors.black.withOpacity(0.18)
-                      : Colors.black.withOpacity(0.06),
+                      ? Colors.black.withValues(alpha: 0.18)
+                      : Colors.black.withValues(alpha: 0.06),
                   blurRadius: 12,
                   offset: const Offset(0, 4),
                 ),
@@ -972,7 +796,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 ListTile(
                   leading: Icon(
                     HugeIcons.strokeRoundedGlobe02,
-                    color: isDark ? Colors.grey[400] : Colors.grey[600],
+                    color: isDark ? Colors.grey[400] : Colors.black,
                   ),
                   title: Text(
                     'Visit Website',
@@ -994,7 +818,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 ListTile(
                   leading: Icon(
                     HugeIcons.strokeRoundedMail01,
-                    color: isDark ? Colors.grey[400] : Colors.grey[600],
+                    color: isDark ? Colors.grey[400] : Colors.black,
                   ),
                   title: Text(
                     'Contact Us',
@@ -1016,7 +840,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 ListTile(
                   leading: Icon(
                     Icons.apps,
-                    color: isDark ? Colors.grey[400] : Colors.grey[600],
+                    color: isDark ? Colors.grey[400] : Colors.black,
                   ),
                   title: Text(
                     'More Apps',
@@ -1100,7 +924,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     '© ${DateTime.now().year} Cybrosys Technologies',
                     style: TextStyle(
                       fontSize: 12,
-                      color: isDark ? Colors.white : AppStyle.primaryColor,
+                      color: AppStyle.primaryColor,
                       fontWeight: FontWeight.normal,
                     ),
                   ),
@@ -1141,7 +965,7 @@ class _SettingsPageState extends State<SettingsPage> {
           width: 48,
           height: 48,
           decoration: BoxDecoration(
-            color: isDark ? Colors.white.withOpacity(.2) : Colors.white,
+            color: isDark ? Colors.white.withValues(alpha: .2) : Colors.white,
             borderRadius: BorderRadius.circular(24),
           ),
           child: IconButton(
@@ -1226,7 +1050,12 @@ class _SettingsPageState extends State<SettingsPage> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Could not open page: ${e.toString()}'),
+          content: Text(
+            odooErrorMessage(
+              e,
+              fallback: 'Could not open the page. Please try again.',
+            ),
+          ),
           behavior: SnackBarBehavior.floating,
           duration: const Duration(seconds: 3),
         ),
@@ -1263,7 +1092,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
     return ListTile(
       contentPadding: const EdgeInsets.symmetric(vertical: 4, horizontal: 0),
-      leading: Icon(icon, color: isDark ? Colors.grey[400] : Colors.grey[600]),
+      leading: Icon(icon, color: isDark ? Colors.grey[400] : Colors.black),
       title: Text(
         title,
         style: TextStyle(
@@ -1284,7 +1113,7 @@ class _SettingsPageState extends State<SettingsPage> {
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 8),
           decoration: BoxDecoration(
-            color: isDark ? Colors.white.withOpacity(0.1) : Colors.grey[200],
+            color: isDark ? Colors.white.withValues(alpha: 0.1) : Colors.white,
             borderRadius: BorderRadius.circular(6),
           ),
           child: DropdownButton<String>(
@@ -1305,6 +1134,11 @@ class _SettingsPageState extends State<SettingsPage> {
             }).toList(),
             onChanged: onChanged,
             underline: const SizedBox(),
+            icon: Icon(
+              HugeIcons.strokeRoundedArrowDown01,
+              size: 18,
+              color: isDark ? Colors.white : Colors.grey[700],
+            ),
             dropdownColor: isDark ? Color(0xFF1F1F1F) : Colors.white,
             isDense: true,
             isExpanded: true,

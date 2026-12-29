@@ -1,24 +1,30 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
-import 'package:hive_ce/hive.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:timezone/data/latest.dart' as tz;
-
 import 'Dashboard/services/app_bootstrapper.dart';
 import 'Dashboard/services/settings_storage_service.dart';
 import 'LoginPage/pages/login_page.dart';
 import 'MO/pages/MoForm/service/background_timer_service.dart';
 import 'core/company/providers/company_provider.dart';
+import 'core/company/session/company_session_manager.dart';
+import 'core/network/device_user_agent.dart';
+import 'core/security/app_lock.dart';
+import 'core/security/server_trust.dart';
+import 'core/security/untrusted_certificate_dialog.dart';
 import 'core/providers/motion_provider.dart';
 import 'core/providers/theme_provider.dart';
 import 'screens/get_started/get_started_screen.dart';
 import 'screens/splash/video_splash_screen.dart';
 import 'package:provider/provider.dart';
-
 import 'MO/pages/MoForm/service/mo_form_service.dart';
 import 'MO/pages/MoList/service/hive/models.dart';
 import 'core/navigation/global_keys.dart';
+import 'core/session/account_switcher.dart';
+import 'core/navigation/unfocus.dart';
 
-/// Entry point of the application.
+/// Entry point of the Mobo Manufacturing app.
 ///
 /// Initializes:
 /// - Flutter bindings
@@ -32,6 +38,12 @@ import 'core/navigation/global_keys.dart';
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   tz.initializeTimeZones();
+  // Before the first request, so Odoo's Devices list names this phone.
+  await DeviceUserAgent.init();
+  // Also before it: a certificate the device does not trust is refused unless
+  // the user approves it.
+  ServerTrust.onUntrusted = askToTrustCertificate;
+  await ServerTrust.install();
 
   // Start background timer service (periodic sync, etc.)
   final timerService = BackgroundTimerService();
@@ -61,22 +73,18 @@ void main() async {
   // Load app settings (e.g. reduce motion preference)
   final settingsStorageService = SettingsStorageService();
   await settingsStorageService.initialize();
-  final reduceMotion =
-      await settingsStorageService.getBool('reduceMotion') ?? false;
+  final reduceMotion = settingsStorageService.getBool('reduceMotion') ?? false;
 
   runApp(
     MultiProvider(
       providers: [
-        // Motion/accessibility settings
-        ChangeNotifierProvider(create: (_) => MotionProvider()),
-
-        // Theme switching (light/dark)
-        ChangeNotifierProvider(create: (_) => ThemeProvider()),
-
-        // Ensure motion provider has initial value from storage
+        // Motion/accessibility settings, seeded with the stored preference
         ChangeNotifierProvider(
           create: (_) => MotionProvider()..setReduceMotion(reduceMotion),
         ),
+
+        // Theme switching (light/dark)
+        ChangeNotifierProvider(create: (_) => ThemeProvider()),
 
         // Company/session context
         ChangeNotifierProvider(
@@ -115,14 +123,51 @@ class LoginApp extends StatefulWidget {
 class _LoginAppState extends State<LoginApp> {
   bool isDarkMode = false;
 
+  /// The session may have been ended in Odoo while the app was away
+  /// (Preferences → Devices → Log out): once the user is back, and past the App
+  /// Lock, land on login right away rather than at the next refresh.
+  final AppLock _appLock = AppLock(
+    onReturned: () => unawaited(CompanySessionManager.verifySession()),
+  );
+
   @override
   void initState() {
     super.initState();
+    CompanySessionManager.onSessionEnded = _onSessionEnded;
+    // Before MaterialApp adds its own, so a locked app gets Back first.
+    WidgetsBinding.instance.addObserver(_appLock);
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(_appLock);
+    _appLock.dispose();
+    CompanySessionManager.onSessionEnded = null;
     super.dispose();
+  }
+
+  /// The server ended the session (Odoo's Preferences → Devices → Log out, a
+  /// password change, `db_name` moving to another database): sign out of
+  /// that account and open login with the reason.
+  ///
+  /// The same steps as the logout dialog, except the server-side end (the
+  /// server already did it) and the other saved accounts, which stay.
+  Future<void> _onSessionEnded() async {
+    final context = navigatorKey.currentContext;
+    if (context != null && context.mounted) {
+      AppBootstrapper.resetAppState(context);
+    }
+    await AccountSwitcher.signOut(
+      keepOtherAccounts: true,
+      endServerSession: false,
+    );
+    navigatorKey.currentState?.pushAndRemoveUntil(
+      MaterialPageRoute<void>(
+        builder: (_) =>
+            const LoginScreen(initialError: SessionEndedException.userMessage),
+      ),
+      (_) => false,
+    );
   }
 
   void toggleTheme(bool value) {
@@ -136,7 +181,7 @@ class _LoginAppState extends State<LoginApp> {
     final themeProvider = Provider.of<ThemeProvider>(context);
 
     return MaterialApp(
-      title: 'Login Page',
+      title: 'mobo Manufacturing',
       // Use dynamic theme from provider
       theme: themeProvider.lightTheme,
       darkTheme: themeProvider.darkTheme,
@@ -145,6 +190,17 @@ class _LoginAppState extends State<LoginApp> {
       // Global keys for scaffold messenger & navigation
       scaffoldMessengerKey: scaffoldMessengerKey,
       navigatorKey: navigatorKey,
+      navigatorObservers: [routeObserver, UnfocusNavigatorObserver()],
+      // Tapping outside a focused field does nothing in Flutter by default, so
+      // a dropdown's open text field and the keyboard would just sit there.
+      // One app-wide handler (and the observer above, for routes) instead of
+      // one per screen or field — see core/navigation/unfocus.dart.
+      //
+      // The App Lock covers all of it, dialogs included.
+      builder: (context, child) => AppLockGate(
+        lock: _appLock,
+        child: unfocusOnOutsideTap(context, child),
+      ),
       initialRoute: '/',
       routes: {
         '/': (context) => VideoSplashScreen(),

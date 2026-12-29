@@ -3,59 +3,24 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import '../service/mo_list_service.dart';
 import 'create_mo_event.dart';
 import 'create_mo_state.dart';
+import '../../../../shared/utils/odoo_error.dart';
 
 /// BLoC responsible for managing the state and business logic of creating
 /// a new Manufacturing Order (MO) in the application.
 ///
-/// Handles two main events:
-/// - [LoadCreateMOData] → loads reference data (products, BOMs, users)
-/// - [CreateManufacturingOrder] → validates and submits the new MO to the backend
+/// Handles [CreateManufacturingOrder]: validates and submits the new MO to the
+/// backend. The lists the form picks from are loaded by the page itself.
 ///
-/// This BLoC interacts with [MoListService] for all data operations (fetching
-/// and creation).
+/// This BLoC interacts with [MoListService] for the creation.
 class CreateMOBloC extends Bloc<CreateMOEvent, CreateMOState> {
   final MoListService _moListService;
 
   /// Initializes the BLoC with the required service and starts in the
   /// initial state ([CreateMOState.initial()]).
   ///
-  /// Registers event handlers for the two supported events.
+  /// Registers the event handler.
   CreateMOBloC(this._moListService) : super(CreateMOState.initial()) {
-    on<LoadCreateMOData>(_onLoadCreateMOData);
     on<CreateManufacturingOrder>(_onCreateManufacturingOrder);
-  }
-
-  /// Handler for [LoadCreateMOData] event.
-  ///
-  /// Loads essential reference data needed to create a manufacturing order:
-  ///   - Products
-  ///   - Bills of Materials (BOMs)
-  ///   - Users (for responsible person selection)
-  ///
-  /// Emits loading state → success with data → or error state.
-  Future<void> _onLoadCreateMOData(
-      LoadCreateMOData event,
-      Emitter<CreateMOState> emit,
-      ) async {
-    emit(state.copyWith(isLoading: true, errorMessage: ''));
-
-    try {
-      final products = await _moListService.loadProducts();
-      final boms = await _moListService.loadBom();
-      final users = await _moListService.loadUsers();
-
-      emit(state.copyWith(
-        isLoading: false,
-        products: products,
-        billOfMaterial: boms,
-        users: users,
-      ));
-    } catch (e) {
-      emit(state.copyWith(
-        isLoading: false,
-        errorMessage: 'Failed to load data: ${e.toString()}',
-      ));
-    }
   }
 
   /// Handler for [CreateManufacturingOrder] event.
@@ -74,39 +39,44 @@ class CreateMOBloC extends Bloc<CreateMOEvent, CreateMOState> {
   /// - 'productData': list of components to consume
   /// - 'workOrderData': list of work orders / operations
   Future<void> _onCreateManufacturingOrder(
-      CreateManufacturingOrder event,
-      Emitter<CreateMOState> emit,
-      ) async {
+    CreateManufacturingOrder event,
+    Emitter<CreateMOState> emit,
+  ) async {
     emit(state.copyWith(isLoading: true, errorMessage: ''));
 
     try {
-
       if (event.moData['moCreate']['product_id'] == null) {
-        emit(state.copyWith(
-          isLoading: false,
-          errorMessage: 'Product is required',
-        ));
+        emit(
+          state.copyWith(isLoading: false, errorMessage: 'Product is required'),
+        );
         return;
       }
 
-      final success = await _moListService.createNewManufacturingOrder(event.moData);
+      final success = await _moListService.createNewManufacturingOrder(
+        event.moData,
+      );
 
       if (success) {
-        emit(state.copyWith(
-          isLoading: false,
-          isSuccess: true,
-        ));
+        emit(state.copyWith(isLoading: false, isSuccess: true));
       } else {
-        emit(state.copyWith(
-          isLoading: false,
-          errorMessage: 'Failed to create Manufacturing Order',
-        ));
+        emit(
+          state.copyWith(
+            isLoading: false,
+            errorMessage: 'Failed to create Manufacturing Order',
+          ),
+        );
       }
     } catch (e) {
-      emit(state.copyWith(
-        isLoading: false,
-        errorMessage: 'Error creating Manufacturing Order: ${e.toString()}',
-      ));
+      emit(
+        state.copyWith(
+          isLoading: false,
+          errorMessage: odooErrorMessage(
+            e,
+            fallback:
+                'Could not create the manufacturing order. Please try again.',
+          ),
+        ),
+      );
     }
   }
 }

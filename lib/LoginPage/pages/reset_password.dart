@@ -2,7 +2,7 @@ import 'package:mobo_manufacturing_app/LoginPage/pages/webview_screen.dart';
 
 import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:flutter/foundation.dart';
+import 'package:google_fonts/google_fonts.dart';
 import 'package:flutter/services.dart';
 import 'package:hugeicons/hugeicons.dart';
 
@@ -11,6 +11,7 @@ import 'package:provider/provider.dart';
 
 import '../../core/providers/motion_provider.dart';
 import '../services/reset_password_service.dart';
+import '../widgets/login_field_icon.dart';
 
 /// Screen for requesting a password reset email.
 ///
@@ -199,8 +200,8 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen>
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
-    return WillPopScope(
-      onWillPop: () async => !_isLoading,
+    return PopScope(
+      canPop: !_isLoading,
       child: Scaffold(
         body: Stack(
           children: [
@@ -213,8 +214,8 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen>
                     fit: BoxFit.cover,
                     colorFilter: ColorFilter.mode(
                       isDark
-                          ? Colors.black.withOpacity(1)
-                          : Colors.white.withOpacity(1),
+                          ? Colors.black.withValues(alpha: 1)
+                          : Colors.white.withValues(alpha: 1),
                       BlendMode.dstATop,
                     ),
                   ),
@@ -223,45 +224,42 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen>
             ),
             LayoutBuilder(
               builder: (context, constraints) {
-                return Padding(
-                  padding: const EdgeInsets.all(24.0),
-                  child: SingleChildScrollView(
-                    padding: const EdgeInsets.symmetric(horizontal: 24.0),
-                    physics: const AlwaysScrollableScrollPhysics(),
-                    child: ConstrainedBox(
-                      constraints: BoxConstraints(
-                        minHeight: constraints.maxHeight,
-                      ),
-                      child: Center(
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 400),
-                          child: Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            crossAxisAlignment: CrossAxisAlignment.center,
-                            children: [
-                              _buildHeader(),
-                              const SizedBox(height: 48),
-                              if (_successMessage != null)
-                                AnimatedBuilder(
-                                  animation: _successAnimationController,
-                                  builder: (context, child) {
-                                    return SlideTransition(
-                                      position: _successSlideAnimation,
-                                      child: FadeTransition(
-                                        opacity: _successFadeAnimation,
-                                        child: _buildSuccessMessage(),
-                                      ),
-                                    );
-                                  },
-                                ),
-                              if (_successMessage == null) ...[
-                                _buildForm(),
-                              ] else ...[
-                                const SizedBox(height: 32),
-                                _buildBackToLoginButton(),
-                              ],
+                return SingleChildScrollView(
+                  padding: const EdgeInsets.symmetric(horizontal: 24.0),
+                  physics: const AlwaysScrollableScrollPhysics(),
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      minHeight: constraints.maxHeight,
+                    ),
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 400),
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            _buildHeader(),
+                            const SizedBox(height: 48),
+                            if (_successMessage != null)
+                              AnimatedBuilder(
+                                animation: _successAnimationController,
+                                builder: (context, child) {
+                                  return SlideTransition(
+                                    position: _successSlideAnimation,
+                                    child: FadeTransition(
+                                      opacity: _successFadeAnimation,
+                                      child: _buildSuccessMessage(),
+                                    ),
+                                  );
+                                },
+                              ),
+                            if (_successMessage == null) ...[
+                              _buildForm(),
+                            ] else ...[
+                              const SizedBox(height: 32),
+                              _buildBackToLoginButton(),
                             ],
-                          ),
+                          ],
                         ),
                       ),
                     ),
@@ -318,7 +316,7 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen>
         const SizedBox(height: 24),
         Text(
           'Reset Password',
-          style: TextStyle(
+          style: GoogleFonts.montserrat(
             fontSize: 28,
             fontWeight: FontWeight.w600,
             color: Colors.white,
@@ -395,13 +393,17 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen>
               hintStyle: TextStyle(
                 fontSize: 14,
                 fontWeight: FontWeight.w400,
-                color: Colors.black.withOpacity(.4),
+                color: Colors.black.withValues(alpha: .4),
               ),
-              prefixIcon: Icon(HugeIcons.strokeRoundedMail01, size: 20),
-              prefixIconColor: MaterialStateColor.resolveWith(
-                (states) => states.contains(MaterialState.disabled)
-                    ? Colors.black26
-                    : Colors.black54,
+              prefixIcon: SizedBox(
+                width: 48,
+                height: 48,
+                child: Center(
+                  child: LoginFieldIcon(
+                    HugeIcons.strokeRoundedMail01,
+                    enabled: !_isLoading,
+                  ),
+                ),
               ),
               suffixIcon: _emailHasError
                   ? Icon(Icons.error_outline, color: Colors.red, size: 20)
@@ -467,7 +469,7 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen>
               style: ElevatedButton.styleFrom(
                 backgroundColor: Colors.black,
                 foregroundColor: Colors.white,
-                disabledBackgroundColor: Colors.black.withOpacity(.75),
+                disabledBackgroundColor: Colors.black.withValues(alpha: .75),
                 disabledForegroundColor: Colors.white,
                 overlayColor: Colors.transparent,
                 surfaceTintColor: Colors.transparent,
@@ -518,9 +520,9 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen>
     return Container(
       padding: const EdgeInsets.all(32),
       decoration: BoxDecoration(
-        color: Colors.white.withOpacity(0.1),
+        color: Colors.white.withValues(alpha: 0.1),
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.white.withOpacity(0.3)),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.3)),
       ),
       child: Column(
         children: [
@@ -560,7 +562,7 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen>
         style: ElevatedButton.styleFrom(
           backgroundColor: Colors.black,
           foregroundColor: Colors.white,
-          disabledBackgroundColor: Colors.black.withOpacity(.75),
+          disabledBackgroundColor: Colors.black.withValues(alpha: .75),
           disabledForegroundColor: Colors.white,
           overlayColor: Colors.transparent,
           surfaceTintColor: Colors.transparent,

@@ -1,10 +1,13 @@
 import 'package:flutter_bloc/flutter_bloc.dart';
 import '../../../core/company/services/session_service.dart';
-import '../../services/common_storage_service.dart';
+import '../../../core/network/odoo_user_agent_client.dart';
+import '../../../shared/utils/access_errors.dart';
+import '../../../shared/utils/database_expiry.dart';
 import 'login_event.dart';
 import 'login_state.dart';
 import '../../services/auth_service.dart';
 import '../../services/network_service.dart';
+import '../../services/odoo_server_database.dart';
 import '../../services/storage_service.dart';
 
 /// Bloc responsible for handling user login flow.
@@ -30,7 +33,7 @@ class LoginBloc extends Bloc<LoginEvent, LoginState> {
   final SessionService sessionService;
 
   /// Stores multiple account data locally.
-  final CommonStorageService _commonStorageService = CommonStorageService();
+  final StorageService _storageService = StorageService();
 
   LoginBloc(
     this.networkService,
@@ -41,6 +44,18 @@ class LoginBloc extends Bloc<LoginEvent, LoginState> {
     on<UrlChanged>(_onUrlChanged);
     on<DatabaseSelected>(_onDatabaseSelected);
     on<LoginSubmitted>(_onLoginSubmitted);
+    on<ResetLogin>(_onResetLogin);
+  }
+
+  /// Drops any pending two-factor challenge and error, keeping the database
+  /// the user already picked.
+  void _onResetLogin(ResetLogin event, Emitter<LoginState> emit) {
+    emit(
+      LoginState(
+        databases: state.databases,
+        selectedDatabase: state.selectedDatabase,
+      ),
+    );
   }
 
   /// Triggered when server URL is changed.
@@ -99,7 +114,16 @@ class LoginBloc extends Bloc<LoginEvent, LoginState> {
     LoginSubmitted event,
     Emitter<LoginState> emit,
   ) async {
-    emit(state.copyWith(loading: true, error: null));
+    emit(
+      state.copyWith(
+        loading: true,
+        error: null,
+        moduleMissing: false,
+        accessDenied: false,
+        isPortalUser: false,
+        databaseExpired: false,
+      ),
+    );
 
     try {
       String finalUrl = event.url.trim();
@@ -115,14 +139,37 @@ class LoginBloc extends Bloc<LoginEvent, LoginState> {
 
       final url = '$finalProtocol$finalUrl';
 
+      // Empty when the server picks its own database (its list is hidden):
+      // its login page tells which one it is. That login-form session is kept
+      // as the app's sign-in, so the account shows once in Odoo's Devices
+      // list.
+      final signedIn = event.serverPicksDatabase && event.database.isEmpty
+          ? await withOdooUserAgentClient(
+              (client) => OdooServerDatabase.signInOnServerDatabase(
+                serverUrl: url,
+                login: event.username.trim(),
+                password: event.password.trim(),
+                client: client,
+              ),
+            )
+          : null;
+      final database = signedIn?.database ?? event.database;
+
       final success = await sessionService.login(
         serverUrl: url,
-        database: event.database,
+        database: database,
         userLogin: event.username.trim(),
         password: event.password.trim(),
+        sessionId: signedIn?.sessionId,
       );
       if (!success) {
-        emit(state.copyWith(loading: false, error: 'Authentication failed.'));
+        emit(
+          state.copyWith(
+            loading: false,
+            error: 'Authentication failed.',
+            moduleMissing: false,
+          ),
+        );
         return;
       }
 
@@ -130,7 +177,7 @@ class LoginBloc extends Bloc<LoginEvent, LoginState> {
 
       if (session != null) {
         await StorageService().clearAccounts();
-        await _commonStorageService.saveAccount({
+        await _storageService.saveAccount({
           'userName': session.userName,
           'userLogin': session.userLogin,
           'userId': session.userId,
@@ -142,21 +189,64 @@ class LoginBloc extends Bloc<LoginEvent, LoginState> {
           'companyId': session.companyId,
           'companyName': session.companyName,
           'isSystem': session.isSystem,
+          'version': session.version,
+          'allowedCompanyIds': session.allowedCompanyIds,
           'url': url,
-          'database': event.database,
+          'database': database,
           'image': '',
         });
 
         emit(LoginSuccess(session));
       } else {
         emit(
-          state.copyWith(loading: false, error: "Invalid username or password"),
+          state.copyWith(
+            loading: false,
+            error: "Invalid username or password",
+            moduleMissing: false,
+          ),
         );
       }
     } catch (e) {
+      // Matched on the type, ahead of every text check below: the message
+      // contains "database", which the string classifiers would read as a
+      // wrong database.
+      if (e is DatabaseExpiredException) {
+        emit(
+          state.copyWith(
+            loading: false,
+            error: null,
+            moduleMissing: false,
+            databaseExpired: true,
+          ),
+        );
+        return;
+      }
+
       final errorStr = e.toString().toLowerCase();
 
-      if (errorStr.contains('two factor') ||
+      if (errorStr.contains('module not installed')) {
+        emit(state.copyWith(loading: false, error: null, moduleMissing: true));
+        return;
+      }
+
+      // Both refusals are surfaced as a blocking Access Denied dialog, with
+      // the portal case naming itself so the user knows to sign in with an
+      // internal account instead.
+      if (isAccessDeniedError(e)) {
+        emit(
+          state.copyWith(
+            loading: false,
+            error: null,
+            moduleMissing: false,
+            accessDenied: true,
+            isPortalUser: isPortalUserAccessError(e),
+          ),
+        );
+        return;
+      }
+
+      if (e is ServerDatabaseTwoFactorRequired ||
+          errorStr.contains('two factor') ||
           errorStr.contains('2fa') ||
           errorStr.contains('null')) {
         await StorageService().clearAccounts();
@@ -172,12 +262,15 @@ class LoginBloc extends Bloc<LoginEvent, LoginState> {
         return;
       }
       final message = _mapError(e);
-      emit(state.copyWith(loading: false, error: message));
+      emit(
+        state.copyWith(loading: false, error: message, moduleMissing: false),
+      );
     }
   }
 
   /// Converts backend or network errors into user-friendly messages.
   String _mapError(dynamic error) {
+    if (error is ServerDatabaseSignInException) return error.message;
     final errorStr = error.toString().toLowerCase();
     if (errorStr.contains('accessdenied') ||
         errorStr.contains('wrong login/password') ||
@@ -232,4 +325,17 @@ class LoginTotpRequired extends LoginState {
     required this.password,
     required this.protocol,
   });
+
+  // Without the credentials in here every instance compares equal, so a second
+  // challenge — a retry, or a different account — is dropped as "same state"
+  // and the screen that was waiting for it is left on its spinner.
+  @override
+  List<Object?> get props => [
+    ...super.props,
+    url,
+    database,
+    username,
+    password,
+    protocol,
+  ];
 }

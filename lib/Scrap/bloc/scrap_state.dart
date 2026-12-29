@@ -107,10 +107,7 @@ class ScrapError extends ScrapState {
   final String message;
   final ScrapLoaded? previousState;
 
-  const ScrapError({
-    required this.message,
-    this.previousState,
-  });
+  const ScrapError({required this.message, this.previousState});
 
   @override
   List<Object?> get props => [message, previousState];

@@ -4,6 +4,7 @@ import '../../models/stock_move.dart';
 import '../../widgets/mo_overview_widgets.dart';
 import 'mo_overview_event.dart';
 import 'mo_overview_state.dart';
+import '../../../../../shared/utils/odoo_error.dart';
 
 /// BLoC responsible for preparing and managing the UI components of the MO Overview page.
 ///
@@ -34,10 +35,11 @@ class MOOverviewBloc extends Bloc<MOOverviewEvent, MOOverviewState> {
   ///
   /// Flow:
   /// 1. Emits loading state
-  /// 2. Builds header card widget (summary info)
-  /// 3. Builds material table widget (components list)
-  /// 4. Emits loaded state containing both pre-built widgets
-  /// 5. On any error → emits error state with message
+  /// 2. Builds the header card (summary info) and the material table
+  ///    (components list) together — they do not depend on each other, so
+  ///    neither waits for the other's request
+  /// 3. Emits loaded state containing both pre-built widgets
+  /// 4. On any error → emits error state with message
   Future<void> _onLoadMOOverview(
     LoadMOOverviewEvent event,
     Emitter<MOOverviewState> emit,
@@ -45,22 +47,23 @@ class MOOverviewBloc extends Bloc<MOOverviewEvent, MOOverviewState> {
     try {
       emit(MOOverviewLoading());
 
-      // Build header summary card
-      final headerCard = await buildHeaderCard(
-        isDark,
-        moItem,
-        moveProducts,
-        workOrders,
-      );
+      // `Future.wait` on a list, not on a record: a failure then reaches the
+      // catch below as itself, so `odooErrorMessage` can still read it.
+      final built = await Future.wait([
+        buildHeaderCard(isDark, moItem, moveProducts, workOrders),
+        buildMaterialTable(isDark, moveProducts, workOrders),
+      ]);
 
-      // Build components/materials table
-      final materialTable = await buildMaterialTable(isDark,moveProducts, workOrders);
-
-      emit(
-        MOOverviewLoaded(headerCard: headerCard, materialTable: materialTable),
-      );
+      emit(MOOverviewLoaded(headerCard: built[0], materialTable: built[1]));
     } catch (e) {
-      emit(MOOverviewError(message: e.toString()));
+      emit(
+        MOOverviewError(
+          message: odooErrorMessage(
+            e,
+            fallback: 'Could not load the overview. Please try again.',
+          ),
+        ),
+      );
     }
   }
 }

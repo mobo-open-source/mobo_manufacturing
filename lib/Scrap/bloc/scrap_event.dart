@@ -13,38 +13,20 @@ abstract class ScrapEvent extends Equatable {
 
 /// Primary event to load or reload scrap items (stock.scrap records).
 ///
-/// Supports:
-/// - Pagination (page number)
-/// - Free-text search
-/// - Filtering by product and/or date
-/// - Status filters (e.g. draft, done)
-/// - Grouping (client-side after fetch)
+/// The bloc owns the query — search, status filters, grouping — so this only
+/// says which page to load and, optionally, a new search. Whatever it leaves
+/// out is kept: a page turn or a reload never loses what the list is narrowed
+/// by.
 class LoadScrapItems extends ScrapEvent {
   final int page;
-  final String? search;
-  final int? productId;
-  final DateTime? date;
-  final List<String>? statusFilters;
-  final String? groupBy;
 
-  const LoadScrapItems({
-    required this.page,
-    this.search,
-    this.productId,
-    this.date,
-    this.statusFilters,
-    this.groupBy,
-  });
+  /// The new search; null keeps the current one, empty ends it.
+  final String? search;
+
+  const LoadScrapItems({required this.page, this.search});
 
   @override
-  List<Object?> get props => [
-    page,
-    search,
-    productId,
-    date,
-    statusFilters,
-    groupBy,
-  ];
+  List<Object?> get props => [page, search];
 }
 
 /// Event to refresh the current page with existing filters/search/grouping.
@@ -61,10 +43,7 @@ class ApplyScrapFiltersAndGroup extends ScrapEvent {
   final List<String> statusFilters;
   final String? groupBy;
 
-  const ApplyScrapFiltersAndGroup({
-    required this.statusFilters,
-    this.groupBy,
-  });
+  const ApplyScrapFiltersAndGroup({required this.statusFilters, this.groupBy});
 
   @override
   List<Object?> get props => [statusFilters, groupBy];
@@ -87,4 +66,13 @@ class ToggleGroupExpanded extends ScrapEvent {
 
   @override
   List<Object?> get props => [groupKey];
+}
+
+/// Event that drops every loaded scrap record and returns the bloc to its
+/// initial state.
+///
+/// The bloc lives above the navigator and survives an account switch, so the
+/// outgoing user's scrap has to be cleared explicitly.
+class ResetScrap extends ScrapEvent {
+  const ResetScrap();
 }

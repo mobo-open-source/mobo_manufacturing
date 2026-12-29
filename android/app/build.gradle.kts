@@ -51,7 +51,16 @@ android {
 
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("release")
+            // The release keystore lives outside the repo (android/key.properties
+            // and *.jks are gitignored). When it isn't present — a fresh clone, or
+            // a machine that only needs to run the app — fall back to debug
+            // signing so release builds still complete. An APK signed this way is
+            // for local use only and cannot be uploaded to Play.
+            signingConfig = if (keystorePropertiesFile.exists()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 }

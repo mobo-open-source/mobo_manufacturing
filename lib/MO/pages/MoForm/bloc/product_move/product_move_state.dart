@@ -23,10 +23,12 @@ class ProductMoveLoading extends ProductMoveState {}
 ///
 /// After loading completes, the bloc emits this state with:
 /// • `moveLines`: list of move line data (each entry is a list of lines for one move)
+/// • `producedLot`: name of the lot/serial the order produced, `-` when none
 class ProductMoveLoaded extends ProductMoveState {
   final List<dynamic> moveLines;
+  final String producedLot;
 
-  ProductMoveLoaded({required this.moveLines});
+  ProductMoveLoaded({required this.moveLines, this.producedLot = '-'});
 }
 
 /// Error state emitted when loading move lines fails.

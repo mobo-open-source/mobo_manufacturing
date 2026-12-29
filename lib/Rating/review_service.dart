@@ -81,9 +81,9 @@ class ReviewService {
   }
 
   Future<void> _checkAndRequestReview(
-      SharedPreferences prefs, [
-        BuildContext? context,
-      ]) async {
+    SharedPreferences prefs, [
+    BuildContext? context,
+  ]) async {
     if (_wasRequestedThisRun) return;
 
     if (prefs.getBool(_keyNeverAskAgain) ?? false) {
@@ -133,11 +133,11 @@ class ReviewService {
           _wasRequestedThisRun = true;
 
           CustomRatingDialog.show(context);
-        } else {
-          // If no context, we just wait or skip for now to avoid showing dialog on transition screen
         }
-      } else {}
-    } else {}
+        // Without a context it is skipped, so the dialog never opens over a
+        // screen transition.
+      }
+    }
   }
 
   /// Postpone the review dialog by a specific duration
@@ -153,6 +153,7 @@ class ReviewService {
   /// Track app open and show dialog if criteria met
   Future<void> checkAndShowRating(BuildContext context) async {
     final prefs = await SharedPreferences.getInstance();
+    if (!context.mounted) return;
     await _checkAndRequestReview(prefs, context);
   }
 
@@ -189,7 +190,9 @@ class ReviewService {
   Future<void> openStoreListing() async {
     try {
       await _inAppReview.openStoreListing();
-    } catch (_) {}
+    } catch (_) {
+      _showFailure('Could not open the store. Please try again later.');
+    }
   }
 
   /// Send email feedback for low ratings (1-3 stars)
@@ -197,27 +200,34 @@ class ReviewService {
     try {
       final Uri emailLaunchUri = Uri(
         scheme: 'mailto',
-        path: 'cybroplay@gmail.com', // Updated support email
+        path: 'cybroplay@gmail.com',
         query: encodeQueryParameters(<String, String>{
           'subject':
-          'Feedback for Odoo Mobile Community (${rating.toInt()} Stars)',
+              'Feedback for Odoo Mobile Community (${rating.toInt()} Stars)',
           'body':
-          'Rating: ${rating.toInt()}/5\n\nComment:\n$comment\n\n---\nSent from Odoo Mobile Community',
+              'Rating: ${rating.toInt()}/5\n\nComment:\n$comment\n\n---\nSent from Odoo Mobile Community',
         }),
       );
 
       if (await canLaunchUrl(emailLaunchUri)) {
         await launchUrl(emailLaunchUri);
-      } else {}
-    } catch (e) {}
+      } else {
+        _showFailure('No email app is available to send the feedback.');
+      }
+    } catch (_) {
+      _showFailure('Could not open the email app. Please try again later.');
+    }
   }
+
+  void _showFailure(String message) => scaffoldMessengerKey.currentState
+      ?.showSnackBar(SnackBar(content: Text(message)));
 
   String? encodeQueryParameters(Map<String, String> params) {
     return params.entries
         .map(
           (MapEntry<String, String> e) =>
-      '${Uri.encodeComponent(e.key)}=${Uri.encodeComponent(e.value)}',
-    )
+              '${Uri.encodeComponent(e.key)}=${Uri.encodeComponent(e.value)}',
+        )
         .join('&');
   }
 
@@ -225,26 +235,6 @@ class ReviewService {
   Future<void> neverAskAgain() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_keyNeverAskAgain, true);
-  }
-
-  /// Debug method to print current review tracking statistics
-  Future<void> printReviewStats() async {
-    final prefs = await SharedPreferences.getInstance();
-
-    int openCount = prefs.getInt(_keyOpenCount) ?? 0;
-    int eventCount = prefs.getInt(_keyEventCount) ?? 0;
-    int? firstOpenEpoch = prefs.getInt(_keyFirstOpenDate);
-    int? nextAllowedEpoch = prefs.getInt(_keyNextAllowedDate);
-    if (firstOpenEpoch != null) {
-      final firstOpenDate = DateTime.fromMillisecondsSinceEpoch(firstOpenEpoch);
-      final daysSinceFirst = DateTime.now().difference(firstOpenDate).inDays;
-    } else {}
-
-    if (nextAllowedEpoch != null) {
-      final nextAllowedDate = DateTime.fromMillisecondsSinceEpoch(
-        nextAllowedEpoch,
-      );
-    } else {}
   }
 
   /// Reset all review tracking data (useful for testing)

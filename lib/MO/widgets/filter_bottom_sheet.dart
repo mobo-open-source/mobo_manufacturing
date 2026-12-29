@@ -43,7 +43,6 @@ class FilterBottomSheet extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-
                   // Drag handle
                   Center(
                     child: Container(
@@ -78,9 +77,7 @@ class FilterBottomSheet extends StatelessWidget {
                           child: Text(
                             "Clear Filter",
                             style: TextStyle(
-                              color: isDark
-                                  ? Colors.white
-                                  : AppStyle.primaryColor,
+                              color: AppStyle.primaryColor,
                               fontWeight: FontWeight.w500,
                             ),
                           ),
@@ -164,7 +161,7 @@ class FilterBottomSheet extends StatelessWidget {
                         'Apply Filter',
                         style: TextStyle(
                           fontWeight: FontWeight.bold,
-                          color: isDark ? Colors.black : Colors.white,
+                          color: Colors.white,
                         ),
                       ),
                       style: ElevatedButton.styleFrom(

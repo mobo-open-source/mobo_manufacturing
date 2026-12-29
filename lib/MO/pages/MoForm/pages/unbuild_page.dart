@@ -1,5 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:hugeicons/hugeicons.dart';
+import '../../../../BoM/widgets/bom_state_view.dart';
+import '../../../../shared/widgets/mobo/mobo_loader.dart';
+import '../../../widgets/mo_page_error.dart';
+import '../bloc/mo_form/mo_form_state.dart';
+import '../widgets/mo_table_card.dart';
+import '../../../../shared/widgets/safe_scaffold.dart';
 
 /// Full-screen page displaying the list of unbuild orders related to a Manufacturing Order (MO).
 ///
@@ -19,12 +25,29 @@ import 'package:hugeicons/hugeicons.dart';
 class UnbuildPage extends StatelessWidget {
   final List<dynamic> unbuildOrders;
 
-  const UnbuildPage({super.key, required this.unbuildOrders});
+  /// Why the unbuild orders could not be loaded, or null when they were. Shown
+  /// with a Retry button in place of an empty table; a list loaded before
+  /// stays, with a notice above it.
+  final String? loadError;
+
+  /// Loads them again.
+  final VoidCallback? onRetry;
+
+  /// They are being loaded again.
+  final bool isLoading;
+
+  const UnbuildPage({
+    super.key,
+    required this.unbuildOrders,
+    this.loadError,
+    this.onRetry,
+    this.isLoading = false,
+  });
 
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    return Scaffold(
+    return SafeScaffold(
       backgroundColor: isDark ? Colors.grey[900] : Colors.grey[50],
       appBar: AppBar(
         elevation: 0,
@@ -49,172 +72,105 @@ class UnbuildPage extends StatelessWidget {
         ),
         automaticallyImplyLeading: false,
       ),
-      body: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Expanded(
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: DataTable(
-                  // ─── Table Columns ─────────────────────────────────────────────
-                  columns: [
-                    DataColumn(
-                      label: Text(
-                        'Reference',
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: isDark ? Colors.white : Colors.black,
-                        ),
-                      ),
-                    ),
-                    DataColumn(
-                      label: Text(
-                        'Product',
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: isDark ? Colors.white : Colors.black,
-                        ),
-                      ),
-                    ),
-                    DataColumn(
-                      label: Text(
-                        'Bill of Material',
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: isDark ? Colors.white : Colors.black,
-                        ),
-                      ),
-                    ),
-                    DataColumn(
-                      label: Text(
-                        'Manufacturing Order',
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: isDark ? Colors.white : Colors.black,
-                        ),
-                      ),
-                    ),
-                    DataColumn(
-                      label: Text(
-                        'Lot/Serial Number',
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: isDark ? Colors.white : Colors.black,
-                        ),
-                      ),
-                    ),
-                    DataColumn(
-                      label: Text(
-                        'Quantity',
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: isDark ? Colors.white : Colors.black,
-                        ),
-                      ),
-                    ),
-                    DataColumn(
-                      label: Text(
-                        'Company',
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: isDark ? Colors.white : Colors.black,
-                        ),
-                      ),
-                    ),
-                    DataColumn(
-                      label: Text(
-                        'Status',
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: isDark ? Colors.white : Colors.black,
-                        ),
-                      ),
-                    ),
-                  ],
+      body: _buildBody(isDark),
+    );
+  }
 
-                  // ─── Table Rows ─────────────────────────────────────────────────
-                  rows: unbuildOrders.map((item) {
-                    return DataRow(
-                      cells: [
-                        DataCell(Text(item['name']?.toString() ?? 'N/A')),
-                        DataCell(
-                          Text(
-                            item['product_id'] is List
-                                ? (item['product_id'][1]?.toString() ?? 'N/A')
-                                : 'N/A',
-                          ),
-                        ),
-                        DataCell(
-                          Text(
-                            item['bom_id'] is List
-                                ? (item['bom_id'][1]?.toString() ?? 'N/A')
-                                : 'N/A',
-                          ),
-                        ),
-                        DataCell(
-                          Text(
-                            item['mo_id'] is List
-                                ? (item['mo_id'][1]?.toString() ?? 'N/A')
-                                : 'N/A',
-                          ),
-                        ),
-                        DataCell(
-                          Text(
-                            item['lot_id'] is List
-                                ? (item['lot_id'][1]?.toString() ?? 'N/A')
-                                : 'N/A',
-                          ),
-                        ),
-                        DataCell(
-                          Text(item['product_qty']?.toString() ?? 'N/A'),
-                        ),
-                        DataCell(
-                          Text(
-                            item['company_id'] is List
-                                ? (item['company_id'][1]?.toString() ?? 'N/A')
-                                : 'N/A',
-                          ),
-                        ),
-                        DataCell(
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 4,
-                            ),
-                            decoration: BoxDecoration(
-                              color: (item['state'] == 'done')
-                                  ? Colors.green.withOpacity(0.2)
-                                  : (item['state'] == 'draft')
-                                  ? Colors.orange.withOpacity(0.2)
-                                  : Colors.grey.withOpacity(0.2),
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                            child: Text(
-                              (item['state'] == 'done')
-                                  ? 'Done'
-                                  : (item['state'] == 'draft')
-                                  ? 'Draft'
-                                  : item['state']?.toString() ?? 'N/A',
-                              style: TextStyle(
-                                color: (item['state'] == 'done')
-                                    ? Colors.green
-                                    : (item['state'] == 'draft')
-                                    ? Colors.orange
-                                    : Colors.black,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    );
-                  }).toList(),
-                ),
-              ),
-            ),
+  Widget _buildBody(bool isDark) {
+    final error = loadError;
+    if (error == null) return _buildTable(isDark);
+    if (unbuildOrders.isEmpty) {
+      if (isLoading) return const Center(child: MoboLoader());
+      return BomStateView.error(
+        title: MoFormSection.unbuilds.loadFailedTitle,
+        message: error,
+        onAction: onRetry ?? () {},
+      );
+    }
+    return Column(
+      children: [
+        MoOutOfDateNotice(onRetry: isLoading ? null : onRetry),
+        Expanded(child: _buildTable(isDark)),
+      ],
+    );
+  }
+
+  Widget _buildTable(bool isDark) {
+    return SingleChildScrollView(
+      child: MoTableCard(
+        title: 'Unbuild Orders',
+        child: buildCleanDataTable(
+          isDark: isDark,
+          columns: const [
+            DataColumn(label: Text('Reference')),
+            DataColumn(label: Text('Product')),
+            DataColumn(label: Text('Bill of Material')),
+            DataColumn(label: Text('Manufacturing Order')),
+            DataColumn(label: Text('Lot/Serial Number')),
+            DataColumn(label: Text('Quantity')),
+            DataColumn(label: Text('Company')),
+            DataColumn(label: Text('Status')),
           ],
+
+          // ─── Table Rows ─────────────────────────────────────────────────
+          rows: unbuildOrders.map((item) {
+            return DataRow(
+              cells: [
+                DataCell(Text(item['name']?.toString() ?? 'N/A')),
+                DataCell(
+                  Text(
+                    item['product_id'] is List
+                        ? (item['product_id'][1]?.toString() ?? 'N/A')
+                        : 'N/A',
+                  ),
+                ),
+                DataCell(
+                  Text(
+                    item['bom_id'] is List
+                        ? (item['bom_id'][1]?.toString() ?? 'N/A')
+                        : 'N/A',
+                  ),
+                ),
+                DataCell(
+                  Text(
+                    item['mo_id'] is List
+                        ? (item['mo_id'][1]?.toString() ?? 'N/A')
+                        : 'N/A',
+                  ),
+                ),
+                DataCell(
+                  Text(
+                    item['lot_id'] is List
+                        ? (item['lot_id'][1]?.toString() ?? 'N/A')
+                        : 'N/A',
+                  ),
+                ),
+                DataCell(Text(item['product_qty']?.toString() ?? 'N/A')),
+                DataCell(
+                  Text(
+                    item['company_id'] is List
+                        ? (item['company_id'][1]?.toString() ?? 'N/A')
+                        : 'N/A',
+                  ),
+                ),
+                DataCell(
+                  buildStatusPill(
+                    (item['state'] == 'done')
+                        ? 'Done'
+                        : (item['state'] == 'draft')
+                        ? 'Draft'
+                        : item['state']?.toString() ?? 'N/A',
+                    (item['state'] == 'done')
+                        ? Colors.green
+                        : (item['state'] == 'draft')
+                        ? Colors.orange
+                        : Colors.grey,
+                    isDark,
+                  ),
+                ),
+              ],
+            );
+          }).toList(),
         ),
       ),
     );

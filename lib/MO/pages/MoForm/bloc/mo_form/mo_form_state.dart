@@ -1,11 +1,34 @@
 import 'package:equatable/equatable.dart';
 
+import '../../../../../shared/models/odoo_wizard_action.dart';
+import '../../../../../shared/models/scrap_result.dart';
 import '../../models/bom.dart';
 import '../../models/lost_reason.dart';
 import '../../models/mo_work_order.dart';
 import '../../models/product.dart';
 import '../../models/stock_move.dart';
+import '../../models/unbuild_outcome.dart';
 import '../../models/user_model.dart';
+
+/// A part of the order that is read from the server on its own, so one that
+/// cannot be read is reported without hiding the others.
+enum MoFormSection {
+  order('this manufacturing order'),
+  components('the components'),
+  workOrders('the work orders'),
+  scraps('the scrap orders'),
+  unbuilds('the unbuild orders'),
+
+  /// What the Scrap dialog offers to scrap.
+  scrapProducts('the products to scrap');
+
+  const MoFormSection(this._label);
+
+  final String _label;
+
+  /// Heading of the error shown in place of the section.
+  String get loadFailedTitle => 'Could not load $_label';
+}
 
 /// Immutable state class for the Manufacturing Order (MO) form screen.
 ///
@@ -29,6 +52,11 @@ class MoFormState extends Equatable {
   final List<dynamic> scrapProduct;
   final bool isLoading;
   final String errorMessage;
+
+  /// A transient confirmation (e.g. "Work order blocked") the UI shows once
+  /// as a snackbar then clears via `ClearMoFormSuccess` — mirrors
+  /// [errorMessage]'s own show-once-then-clear pattern.
+  final String successMessage;
   final int? selectedPartnerId;
   final int? selectedMo;
   final String? selectedMoName;
@@ -62,6 +90,33 @@ class MoFormState extends Equatable {
   final Map<int, Duration> workOrderDurations;
   final Map<int, DateTime> workOrderStartTimes;
 
+  /// Set when a scrap could not be validated because the product is not
+  /// available in the requested quantity — the UI asks the user to confirm.
+  final InsufficientScrapWarning? pendingScrapWarning;
+
+  /// A wizard Odoo returned while finishing the order (backorder question,
+  /// consumption warning, serial-numbers sheet). The page opens it as a dialog
+  /// and reports the answer back with `ProduceOutcomeReceived`.
+  final OdooWizardAction? pendingProduceWizard;
+
+  /// True while a lot/serial operation (generate, pick, clear) is running.
+  /// Kept apart from [isLoading] so the form stays on screen instead of
+  /// flashing its loading skeleton for a one-field change.
+  final bool isLotBusy;
+
+  /// Odoo's *Insufficient Quantity To Unbuild* question, waiting for the
+  /// user's answer.
+  final UnbuildNeedsConfirmation? pendingUnbuildWarning;
+
+  /// Orders Odoo opened after the last step — the backorder(s) *Create
+  /// backorder* made. The page opens them once, then clears this.
+  final List<int> ordersToOpen;
+
+  /// Why each section that could not be read last time failed, in words for the
+  /// user. The section keeps what it had, so an empty list with an entry here
+  /// means "not known", not "none".
+  final Map<MoFormSection, String> loadErrors;
+
   const MoFormState({
     this.moItem = const [],
     this.moveProducts = const [],
@@ -75,6 +130,7 @@ class MoFormState extends Equatable {
     this.scrapProduct = const [],
     this.isLoading = false,
     this.errorMessage = '',
+    this.successMessage = '',
     this.selectedPartnerId,
     this.selectedMo,
     this.selectedMoName,
@@ -107,6 +163,12 @@ class MoFormState extends Equatable {
     this.workOrderStarted = const {},
     this.workOrderDurations = const {},
     this.workOrderStartTimes = const {},
+    this.pendingScrapWarning,
+    this.pendingProduceWizard,
+    this.isLotBusy = false,
+    this.pendingUnbuildWarning,
+    this.ordersToOpen = const [],
+    this.loadErrors = const {},
   });
 
   /// Creates a new state instance with some fields overridden.
@@ -125,6 +187,7 @@ class MoFormState extends Equatable {
     List<dynamic>? scrapProduct,
     bool? isLoading,
     String? errorMessage,
+    String? successMessage,
     int? selectedPartnerId,
     int? selectedMo,
     String? selectedMoName,
@@ -157,6 +220,20 @@ class MoFormState extends Equatable {
     Map<int, bool>? workOrderStarted,
     Map<int, Duration>? workOrderDurations,
     Map<int, DateTime>? workOrderStartTimes,
+    InsufficientScrapWarning? pendingScrapWarning,
+    // `pendingScrapWarning: null` cannot clear the field (the `??` fallbacks
+    // keep the old value), so clearing needs an explicit flag.
+    bool clearPendingScrapWarning = false,
+    OdooWizardAction? pendingProduceWizard,
+    // Same reason as above: `null` would keep the old wizard.
+    bool clearPendingProduceWizard = false,
+    bool? isLotBusy,
+    UnbuildNeedsConfirmation? pendingUnbuildWarning,
+    // Same reason again.
+    bool clearPendingUnbuildWarning = false,
+    List<int>? ordersToOpen,
+    bool clearOrdersToOpen = false,
+    Map<MoFormSection, String>? loadErrors,
   }) {
     return MoFormState(
       moItem: moItem ?? this.moItem,
@@ -171,6 +248,7 @@ class MoFormState extends Equatable {
       scrapProduct: scrapProduct ?? this.scrapProduct,
       isLoading: isLoading ?? this.isLoading,
       errorMessage: errorMessage ?? this.errorMessage,
+      successMessage: successMessage ?? this.successMessage,
       selectedPartnerId: selectedPartnerId ?? this.selectedPartnerId,
       selectedMo: selectedMo ?? this.selectedMo,
       selectedMoName: selectedMoName ?? this.selectedMoName,
@@ -207,6 +285,20 @@ class MoFormState extends Equatable {
       workOrderStarted: workOrderStarted ?? this.workOrderStarted,
       workOrderDurations: workOrderDurations ?? this.workOrderDurations,
       workOrderStartTimes: workOrderStartTimes ?? this.workOrderStartTimes,
+      pendingScrapWarning: clearPendingScrapWarning
+          ? null
+          : (pendingScrapWarning ?? this.pendingScrapWarning),
+      pendingProduceWizard: clearPendingProduceWizard
+          ? null
+          : (pendingProduceWizard ?? this.pendingProduceWizard),
+      isLotBusy: isLotBusy ?? this.isLotBusy,
+      pendingUnbuildWarning: clearPendingUnbuildWarning
+          ? null
+          : (pendingUnbuildWarning ?? this.pendingUnbuildWarning),
+      ordersToOpen: clearOrdersToOpen
+          ? const []
+          : (ordersToOpen ?? this.ordersToOpen),
+      loadErrors: loadErrors ?? this.loadErrors,
     );
   }
 
@@ -242,6 +334,7 @@ class MoFormState extends Equatable {
     scrapProduct,
     isLoading,
     errorMessage,
+    successMessage,
     selectedPartnerId,
     selectedMo,
     selectedMoName,
@@ -274,5 +367,11 @@ class MoFormState extends Equatable {
     workOrderStarted,
     workOrderDurations,
     workOrderStartTimes,
+    pendingScrapWarning,
+    pendingProduceWizard,
+    isLotBusy,
+    pendingUnbuildWarning,
+    ordersToOpen,
+    loadErrors,
   ];
 }

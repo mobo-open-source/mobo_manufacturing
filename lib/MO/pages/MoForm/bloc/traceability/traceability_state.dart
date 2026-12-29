@@ -24,11 +24,17 @@ class TraceabilityLoading extends TraceabilityState {}
 /// After loading completes successfully, the bloc emits this state with:
 /// • `productDetails`: detailed info about the main produced product
 /// • `moveLines`: list of detailed move line records (each entry corresponds to one stock move)
+/// • `producedLot`: name of the lot/serial the order produced, `-` when none
 class TraceabilityLoaded extends TraceabilityState {
   final List<dynamic> productDetails;
   final List<dynamic> moveLines;
+  final String producedLot;
 
-  TraceabilityLoaded({required this.productDetails, required this.moveLines});
+  TraceabilityLoaded({
+    required this.productDetails,
+    required this.moveLines,
+    this.producedLot = '-',
+  });
 }
 
 /// Error state emitted when loading traceability data fails.

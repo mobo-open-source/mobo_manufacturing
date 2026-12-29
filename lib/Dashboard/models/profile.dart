@@ -1,3 +1,5 @@
+import '../../shared/utils/image_utils.dart';
+
 /// Represents a user or contact profile with personal and professional details.
 ///
 /// This model is typically used to store and manage partner/contact information
@@ -76,10 +78,15 @@ class Profile {
       phone: extractStringField(json['phone']),
       mail: extractStringField(json['email']),
       address: extractStringField(json['contact_address']),
-      mobile: extractStringField(json['mobile']),
+      // `res.partner.mobile` below Odoo 19; `res.users.mobile_phone` when `hr`
+      // is installed — the service asks for whichever the server has.
+      mobile: extractStringField(json['mobile']).isNotEmpty
+          ? extractStringField(json['mobile'])
+          : extractStringField(json['mobile_phone']),
       website: extractStringField(json['website']),
       jobTitle: extractStringField(json['function']),
-      image: extractStringField(json['image_1920']),
+      // Odoo 20 sends a Binary field as {content, size}, 17-19 as base64 text.
+      image: binaryToBase64(json['image_1920']) ?? '',
       company: extractName(json['company_id']),
       street: extractStringField(json['street']),
       street2: extractStringField(json['street2']),

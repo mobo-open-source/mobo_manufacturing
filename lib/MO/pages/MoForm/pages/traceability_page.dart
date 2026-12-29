@@ -1,13 +1,15 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
-import 'package:loading_animation_widget/loading_animation_widget.dart';
-import '../../../../globals.dart';
 import 'package:hugeicons/hugeicons.dart';
 import 'package:intl/intl.dart';
 import '../bloc/traceability/traceability_bloc.dart';
 import '../bloc/traceability/traceability_event.dart';
 import '../bloc/traceability/traceability_state.dart';
 import '../models/stock_move.dart';
+import '../../../widgets/mo_page_error.dart';
+import '../../../widgets/shimmer_table_loading.dart';
+import '../widgets/mo_table_card.dart';
+import '../../../../shared/widgets/safe_scaffold.dart';
 
 /// Full-screen traceability report page for a Manufacturing Order (MO).
 ///
@@ -36,7 +38,7 @@ class TraceabilityPage extends StatelessWidget {
       create: (_) =>
           TraceabilityBloc(moItem: moItem, moveProducts: moveProducts)
             ..add(LoadTraceabilityEvent()),
-      child: Scaffold(
+      child: SafeScaffold(
         backgroundColor: isDark ? Colors.grey[900] : Colors.grey[50],
         appBar: AppBar(
           elevation: 0,
@@ -61,30 +63,23 @@ class TraceabilityPage extends StatelessWidget {
           ),
           automaticallyImplyLeading: false,
         ),
-        body: Padding(
-          padding: const EdgeInsets.all(16),
-          child: BlocBuilder<TraceabilityBloc, TraceabilityState>(
-            builder: (context, state) {
-              if (state is TraceabilityLoading) {
-                return Center(
-                  child: LoadingAnimationWidget.fourRotatingDots(
-                    color: isDark ? Colors.white : AppStyle.primaryColor,
-                    size: 50,
-                  ),
-                );
-              } else if (state is TraceabilityError) {
-                return Center(child: Text('Error: ${state.message}'));
-              } else if (state is TraceabilityLoaded) {
-                return TraceabilityDataTable(
-                  moItem: moItem,
-                  moveProducts: moveProducts,
-                  productDetails: state.productDetails,
-                  moveLines: state.moveLines,
-                );
-              }
-              return const SizedBox.shrink();
-            },
-          ),
+        body: BlocBuilder<TraceabilityBloc, TraceabilityState>(
+          builder: (context, state) {
+            if (state is TraceabilityLoading) {
+              return const MoTablePageShimmer(columns: 4);
+            } else if (state is TraceabilityError) {
+              return MoPageError(state.message);
+            } else if (state is TraceabilityLoaded) {
+              return TraceabilityDataTable(
+                moItem: moItem,
+                moveProducts: moveProducts,
+                productDetails: state.productDetails,
+                moveLines: state.moveLines,
+                producedLot: state.producedLot,
+              );
+            }
+            return const SizedBox.shrink();
+          },
         ),
       ),
     );
@@ -105,12 +100,16 @@ class TraceabilityDataTable extends StatefulWidget {
   final List<dynamic> productDetails;
   final List<dynamic> moveLines;
 
+  /// Name of the lot/serial the order produced (see `producedLotLabel`).
+  final String producedLot;
+
   const TraceabilityDataTable({
     super.key,
     required this.moItem,
     required this.moveProducts,
     required this.productDetails,
     required this.moveLines,
+    this.producedLot = '-',
   });
 
   @override
@@ -129,6 +128,16 @@ class _TraceabilityDataTableState extends State<TraceabilityDataTable> {
     isExpanded = List.filled(widget.moveProducts.length, false);
   }
 
+  /// Lot/serial name of a move's first move line, or '-' when none is set.
+  ///
+  /// Odoo reports an empty many2one as `false`, which must not be shown.
+  String _lotLabel(dynamic moveLine) {
+    if (moveLine is! List || moveLine.isEmpty) return '-';
+    final lot = moveLine[0]['lot_id'];
+    if (lot is List && lot.length > 1) return lot[1].toString();
+    return '-';
+  }
+
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
@@ -136,9 +145,14 @@ class _TraceabilityDataTableState extends State<TraceabilityDataTable> {
     // ─── Build table rows ─────────────────────────────────────────────────
     List<DataRow> dataRows = [];
 
+    // Odoo returns `false` for an unset date, which must show as '-'.
     final rawDate = widget.moItem[0]['date_finished'];
-    DateTime parsedDate = DateTime.parse("${rawDate}Z").toLocal();
-    String formattedDate = DateFormat('MM/dd/yyyy HH:mm:ss').format(parsedDate);
+    final parsedDate = rawDate is String
+        ? DateTime.tryParse("${rawDate}Z")?.toLocal()
+        : null;
+    final String formattedDate = parsedDate != null
+        ? DateFormat('MM/dd/yyyy HH:mm:ss').format(parsedDate)
+        : '-';
 
     // 1. MO-level produced item row (always shown)
     dataRows.add(
@@ -166,7 +180,7 @@ class _TraceabilityDataTableState extends State<TraceabilityDataTable> {
           ),
           DataCell(
             Text(
-              formattedDate ?? '-',
+              formattedDate,
               style: TextStyle(
                 fontWeight: FontWeight.w500,
                 color: isDark ? Colors.white : Colors.black,
@@ -175,10 +189,7 @@ class _TraceabilityDataTableState extends State<TraceabilityDataTable> {
           ),
           DataCell(
             Text(
-              (widget.moItem[0]['lot_producing_id'] is List &&
-                      widget.moItem[0]['lot_producing_id']!.length > 1)
-                  ? widget.moItem[0]['lot_producing_id'][1].toString()
-                  : '-',
+              widget.producedLot,
               style: TextStyle(
                 fontWeight: FontWeight.w500,
                 color: isDark ? Colors.white : Colors.black,
@@ -242,16 +253,8 @@ class _TraceabilityDataTableState extends State<TraceabilityDataTable> {
               ),
             ),
             DataCell(Text(move.productId?[1] ?? '-')),
-            DataCell(Text(formattedDate ?? '-')),
-            DataCell(
-              Text(
-                moveLine != null && moveLine.isNotEmpty
-                    ? (moveLine[0]['lot_id'] is List
-                          ? moveLine[0]['lot_id'][1].toString()
-                          : moveLine[0]['lot_id'].toString())
-                    : '-',
-              ),
-            ),
+            DataCell(Text(formattedDate)),
+            DataCell(Text(_lotLabel(moveLine))),
             DataCell(Text(move.locationId?[1] ?? '-')),
             DataCell(Text(move.locationDestId?[1] ?? '-')),
             DataCell(Text(move.quantity.toString())),
@@ -267,16 +270,8 @@ class _TraceabilityDataTableState extends State<TraceabilityDataTable> {
               const DataCell(Text('')),
               DataCell(Text('Inventory Adjustment')),
 
-              DataCell(Text(formattedDate ?? '-')),
-              DataCell(
-                Text(
-                  moveLine != null && moveLine.isNotEmpty
-                      ? (moveLine[0]['lot_id'] is List
-                            ? moveLine[0]['lot_id'][1].toString()
-                            : moveLine[0]['lot_id'].toString())
-                      : '-',
-                ),
-              ),
+              DataCell(Text(formattedDate)),
+              DataCell(Text(_lotLabel(moveLine))),
               const DataCell(Text("Inventory adjustment")),
               const DataCell(Text('Stock')),
               DataCell(
@@ -292,75 +287,21 @@ class _TraceabilityDataTableState extends State<TraceabilityDataTable> {
     }
 
     return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      child: DataTable(
-        // ─── Table Columns ──────────────────────────────────────────────────
-        columns: [
-          DataColumn(
-            label: Text(
-              'Reference',
-              style: TextStyle(
-                fontWeight: FontWeight.bold,
-                color: isDark ? Colors.white : Colors.black,
-              ),
-            ),
-          ),
-          DataColumn(
-            label: Text(
-              'Product',
-              style: TextStyle(
-                fontWeight: FontWeight.bold,
-                color: isDark ? Colors.white : Colors.black,
-              ),
-            ),
-          ),
-          DataColumn(
-            label: Text(
-              'Date',
-              style: TextStyle(
-                fontWeight: FontWeight.bold,
-                color: isDark ? Colors.white : Colors.black,
-              ),
-            ),
-          ),
-          DataColumn(
-            label: Text(
-              'Lot/Serial #',
-              style: TextStyle(
-                fontWeight: FontWeight.bold,
-                color: isDark ? Colors.white : Colors.black,
-              ),
-            ),
-          ),
-          DataColumn(
-            label: Text(
-              'From',
-              style: TextStyle(
-                fontWeight: FontWeight.bold,
-                color: isDark ? Colors.white : Colors.black,
-              ),
-            ),
-          ),
-          DataColumn(
-            label: Text(
-              'To',
-              style: TextStyle(
-                fontWeight: FontWeight.bold,
-                color: isDark ? Colors.white : Colors.black,
-              ),
-            ),
-          ),
-          DataColumn(
-            label: Text(
-              'Quantity',
-              style: TextStyle(
-                fontWeight: FontWeight.bold,
-                color: isDark ? Colors.white : Colors.black,
-              ),
-            ),
-          ),
-        ],
-        rows: dataRows,
+      child: MoTableCard(
+        title: 'Traceability Report',
+        child: buildCleanDataTable(
+          isDark: isDark,
+          columns: const [
+            DataColumn(label: Text('Reference')),
+            DataColumn(label: Text('Product')),
+            DataColumn(label: Text('Date')),
+            DataColumn(label: Text('Lot/Serial #')),
+            DataColumn(label: Text('From')),
+            DataColumn(label: Text('To')),
+            DataColumn(label: Text('Quantity')),
+          ],
+          rows: dataRows,
+        ),
       ),
     );
   }
